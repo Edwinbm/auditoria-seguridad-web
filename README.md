@@ -1,6 +1,7 @@
 # 🛡️ Auditoría de Seguridad Web
 
 [![Pruebas](https://github.com/Edwinbm/auditoria-seguridad-web/actions/workflows/pruebas.yml/badge.svg)](https://github.com/Edwinbm/auditoria-seguridad-web/actions/workflows/pruebas.yml)
+[![Docker](https://github.com/Edwinbm/auditoria-seguridad-web/actions/workflows/docker.yml/badge.svg)](https://github.com/Edwinbm/auditoria-seguridad-web/pkgs/container/auditoria-seguridad-web)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![OWASP](https://img.shields.io/badge/OWASP-Top%2010-000000?logo=owasp&logoColor=white)
@@ -34,7 +35,25 @@ una **metodología de auditoría en 9 capas**. La creé para certificar producto
 
 Cada hallazgo tiene **severidad** (crítico, alto, medio, bajo), **código** y **recomendación**.
 
-## 🚀 Uso
+## 🐳 Uso con Docker (sin instalar nada)
+
+```bash
+docker run --rm ghcr.io/edwinbm/auditoria-seguridad-web --target https://mi-app.com --autorizado
+```
+
+Para guardar el reporte en tu carpeta actual y usar tu propia configuración:
+
+```bash
+docker run --rm -v "$PWD:/reportes" --user "$(id -u)" \
+  ghcr.io/edwinbm/auditoria-seguridad-web \
+  --target https://mi-app.com --config config.json --autorizado
+```
+
+La imagen es multiplataforma (amd64 y arm64: PC, Mac con Apple Silicon, Raspberry Pi y servidores ARM)
+y corre **sin privilegios de root**. Antes de publicarse, cada versión se prueba automáticamente
+contra el laboratorio.
+
+## 🚀 Uso con Python
 
 ```bash
 git clone https://github.com/Edwinbm/auditoria-seguridad-web.git
@@ -65,7 +84,9 @@ Ejemplo: bloquear un despliegue si aparece algo crítico.
 
 ```yaml
 - name: Auditoría de seguridad post-despliegue
-  run: python3 auditoria_web.py --target https://staging.mi-app.com --config config.json --autorizado
+  run: |
+    docker run --rm -v "$PWD:/reportes" --user "$(id -u)" ghcr.io/edwinbm/auditoria-seguridad-web \
+      --target https://staging.mi-app.com --config config.json --autorizado
 ```
 
 ## 📄 Reportes de ejemplo
@@ -99,6 +120,7 @@ python3 -m pytest -v tests
 - Pruebas de JWT (algoritmo `none`, expiración, revocación tras logout)
 - Detección de IDOR con dos cuentas de prueba
 - Reporte en HTML y JSON
+- Paquete en PyPI (`pip install auditoria-web`)
 - Escaneo de puertos expuestos (bases de datos, paneles de administración)
 
 ## 👤 Autor

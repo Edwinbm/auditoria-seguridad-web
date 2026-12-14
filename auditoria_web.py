@@ -39,7 +39,7 @@ try:  # certifi viene con requests; evita fallos de CA en Python de macOS/Window
 except ImportError:  # pragma: no cover
     _CA = None
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 SEVERIDADES = ["CRITICO", "ALTO", "MEDIO", "BAJO", "INFO"]
 ICONOS = {"CRITICO": "🔴", "ALTO": "🟠", "MEDIO": "🟡", "BAJO": "🔵", "INFO": "⚪"}
