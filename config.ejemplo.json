@@ -1,0 +1,12 @@
+{
+  "api": "/api/v1",
+  "endpoints_protegidos": ["/auth/me", "/users/", "/pacientes/", "/pagos/", "/admin/"],
+  "login": {"ruta": "/auth/login", "campo_usuario": "email", "campo_clave": "password"},
+  "honeypot": {
+    "ruta": "/auth/register",
+    "campo": "website",
+    "datos": {"email": "bot@ejemplo.invalid", "password": "Prueba1234!", "nombre": "Bot"}
+  },
+  "intentos_rate_limit": 6,
+  "timeout": 12
+}
