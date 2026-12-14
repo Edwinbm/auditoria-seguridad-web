@@ -77,13 +77,13 @@ def test_reporte_markdown(inseguro):
 
 def test_exige_autorizacion_explicita():
     r = subprocess.run([sys.executable, "auditoria_web.py", "--target", "http://127.0.0.1:9"],
-                       cwd=RAIZ, capture_output=True, text=True)
+                       cwd=RAIZ, capture_output=True, text=True, encoding="utf-8")
     assert r.returncode == 3 and "--autorizado" in r.stdout
 
 
 def test_cli_completo(inseguro, tmp_path):
     salida = tmp_path / "reporte.md"
     r = subprocess.run([sys.executable, "auditoria_web.py", "--target", inseguro, "--autorizado",
-                        "--sin-color", "--output", str(salida)], cwd=RAIZ, capture_output=True, text=True)
+                        "--sin-color", "--output", str(salida)], cwd=RAIZ, capture_output=True, text=True, encoding="utf-8")
     assert r.returncode == 2, r.stdout + r.stderr
     assert salida.read_text(encoding="utf-8").count("CRITICO") >= 3
