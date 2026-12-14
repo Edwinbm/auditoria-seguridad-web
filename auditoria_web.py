@@ -508,7 +508,17 @@ class Auditoria:
         return "\n".join(L) + "\n"
 
 
+def _consola_utf8():
+    """La consola de Windows usa cp1252 por defecto y no puede imprimir emojis."""
+    for flujo in (sys.stdout, sys.stderr):
+        try:
+            flujo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main(argv=None):
+    _consola_utf8()
     ap = argparse.ArgumentParser(description="Auditoría de seguridad para aplicaciones web y APIs REST.")
     ap.add_argument("--target", required=True, help="URL base del sitio, ej. https://mi-app.com")
     ap.add_argument("--config", help="Archivo JSON con rutas de la API (ver config.ejemplo.json)")

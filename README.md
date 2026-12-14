@@ -2,7 +2,7 @@
 
 [![Pruebas](https://github.com/Edwinbm/auditoria-seguridad-web/actions/workflows/pruebas.yml/badge.svg)](https://github.com/Edwinbm/auditoria-seguridad-web/actions/workflows/pruebas.yml)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
-![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![OWASP](https://img.shields.io/badge/OWASP-Top%2010-000000?logo=owasp&logoColor=white)
 
 **Herramienta de línea de comandos para auditar la seguridad de aplicaciones web y APIs REST**, más

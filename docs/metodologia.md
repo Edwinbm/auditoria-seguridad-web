@@ -346,7 +346,7 @@ Verificar:
 
 ```bash
 # Verificar que el .env en producción tiene valores reales
-ssh -i server.key usuario@servidor "grep -E 'SECRET_KEY|PASSWORD|KEY' /ruta/.env"
+ssh -i ~/.ssh/mi_llave usuario@servidor "grep -E 'SECRET_KEY|PASSWORD|KEY' /ruta/.env"
 
 # Lista de checks:
 # ✓ SECRET_KEY ≠ placeholder
