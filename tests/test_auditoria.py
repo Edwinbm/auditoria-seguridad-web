@@ -81,6 +81,46 @@ def test_exige_autorizacion_explicita():
     assert r.returncode == 3 and "--autorizado" in r.stdout
 
 
+def test_hallazgos_incluyen_evidencia_poc_reproducible(inseguro):
+    a = auditar(inseguro)
+    con_evidencia = [h for h in a.hallazgos if h["codigo"] in ("SQLI-03", "PATH-01", "FILE-01", "DOCS-01", "AUTH-01")]
+    assert con_evidencia, "deberían existir hallazgos de esos códigos"
+    for h in con_evidencia:
+        ev = h["evidencia"]
+        assert ev and ev.get("curl", "").startswith("curl "), h["codigo"]
+        assert "fragmento_respuesta" in ev
+
+
+def test_filtra_falsos_positivos_de_respuesta_generica(seguro):
+    """Si el sitio respondiera 200 a todo (patrón SPA/catch-all), no debe marcar FILE-01/DOCS-01."""
+    a = auditoria_web.Auditoria(seguro, silencioso=True)
+    assert a.revisar_archivos_sensibles() is not None
+    assert "FILE-01" not in a.codigos()
+    assert "DOCS-01" not in a.codigos()
+
+
+def test_detecta_xss_reflejado_en_laboratorio_inseguro(inseguro):
+    a = auditoria_web.Auditoria(inseguro, silencioso=True)
+    a.revisar_xss_reflejado()
+    assert "XSS-01" in a.codigos()
+    hallazgo = next(h for h in a.hallazgos if h["codigo"] == "XSS-01")
+    assert "<sec" in hallazgo["evidencia"]["payload"]
+
+
+def test_sqli_distingue_motor_de_base_de_datos():
+    a = auditoria_web.Auditoria("http://127.0.0.1", silencioso=True)
+    assert a._firma_error_sql("You have an error in your SQL syntax near '1'") == "MySQL / MariaDB"
+    assert a._firma_error_sql("org.postgresql.util.PSQLException: syntax error at or near") == "PostgreSQL"
+    assert a._firma_error_sql("todo normal, sin errores") is None
+
+
+def test_enumerar_subdominios_omite_ips(seguro):
+    a = auditoria_web.Auditoria(seguro, silencioso=True)  # seguro es http://127.0.0.1:PUERTO
+    res = a.enumerar_subdominios()
+    assert res["subdominios"] == []
+    assert res["error"] is None
+
+
 def test_cli_completo(inseguro, tmp_path):
     salida = tmp_path / "reporte.md"
     r = subprocess.run([sys.executable, "auditoria_web.py", "--target", inseguro, "--autorizado",

@@ -50,19 +50,29 @@ def crear_manejador(modo):
 
         def do_GET(self):
             p = self.path
-            if p == "/":
+            if p.startswith("/"):
+                ruta, _, qs = p.partition("?")
+            else:
+                ruta, qs = p, ""
+            if ruta == "/" and not seguro and "sec" in qs and "%3C" in qs.upper():
+                # Simula una app vulnerable a XSS reflejado: vuelca el query string sin escapar.
+                import urllib.parse as _u
+                params = _u.parse_qs(qs)
+                reflejo = next(iter(params.values()), [""])[0]
+                return self.responder(200, "<h1>App demo</h1><div>%s</div>" % reflejo, "text/html")
+            if ruta == "/":
                 return self.responder(200, "<h1>App demo</h1>", "text/html")
             if seguro:
-                if p.startswith("/api/v1/"):
+                if ruta.startswith("/api/v1/"):
                     return self.responder(401, {"detail": "No autenticado"})
                 return self.responder(404, {"detail": "Not Found"})
-            if "etc" in p and "passwd" in p:
+            if "etc" in ruta and "passwd" in ruta:
                 return self.responder(200, "root:x:0:0:root:/root:/bin/bash\n", "text/plain")
-            if p == "/.env":
+            if ruta == "/.env":
                 return self.responder(200, "SECRET_KEY=cambiame\nDB_PASSWORD=postgres\n", "text/plain")
-            if p == "/docs":
+            if ruta == "/docs":
                 return self.responder(200, "<html>Swagger UI openapi</html>", "text/html")
-            if p in ("/api/v1/auth/me", "/api/v1/users/"):
+            if ruta in ("/api/v1/auth/me", "/api/v1/users/"):
                 return self.responder(200, [{"id": 1, "email": CUENTA_DEMO}])
             return self.responder(404, {"detail": "Not Found"})
 

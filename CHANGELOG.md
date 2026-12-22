@@ -3,6 +3,31 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) ·
 [versionado semántico](https://semver.org/lang/es/).
 
+## [1.2.0] - 2026-12-22
+
+### Agregado
+- **Evidencia/PoC no destructiva en cada hallazgo**: comando `curl` reproducible y fragmento de la
+  respuesta, para confirmar manualmente cualquier hallazgo antes de darlo por válido.
+- **Enumeración de subdominios** (`SUB-*`) vía Certificate Transparency (crt.sh), pasiva, con
+  resolución de IP y listado completo en el reporte (antes no aparecía ningún subdominio).
+- **XSS reflejado** (`XSS-01`) en parámetros de query comunes, y **XSS en el DOM** (`XSS-02`,
+  `--dom-xss`) confirmado ejecutando la página en un navegador real (Playwright/Chromium headless),
+  no solo verificando que el texto se refleja.
+- **Identificación de tecnologías y versiones** (headers, cookies, meta generator) y **búsqueda de
+  CVE públicos** en el NVD para cada una, con el CVSS cuando está disponible.
+- **Identificación del motor de base de datos** (`SQLI-04`) a partir de mensajes de error filtrados
+  (MySQL/MariaDB, PostgreSQL, SQLite, SQL Server, Oracle).
+- **Escaneo opcional de puertos de bases de datos** (`--puertos-bd`, `DB-01`): PostgreSQL, MySQL,
+  MongoDB, Redis, SQL Server, Elasticsearch, Memcached.
+
+### Corregido (reducción de falsos positivos)
+- Todos los chequeos que comparan contenido (archivos sensibles, docs de API, path traversal) ahora
+  se comparan primero contra la respuesta a una ruta inexistente; si el sitio responde igual a todo
+  (patrón SPA/catch-all), el hallazgo se descarta en vez de reportarse como falso positivo.
+- La inyección SQL ahora compara cada payload contra una petición de login "línea base" (sin payload)
+  en vez de usar umbrales absolutos, y confirma los casos *time-based* exigiendo una diferencia real
+  contra esa línea base.
+
 ## [1.1.0] - 2026-12-14
 
 ### Agregado
@@ -23,5 +48,6 @@ Primera versión pública.
 - Metodología de auditoría en 9 capas (`docs/metodologia.md`).
 - Servidor de laboratorio local (vulnerable y seguro) y pruebas automáticas en Linux, macOS y Windows.
 
+[1.2.0]: https://github.com/Edwinbm/auditoria-seguridad-web/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Edwinbm/auditoria-seguridad-web/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Edwinbm/auditoria-seguridad-web/releases/tag/v1.0.0

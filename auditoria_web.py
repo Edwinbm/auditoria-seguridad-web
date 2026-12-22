@@ -4,8 +4,10 @@ auditoria_web.py: auditoría automática de seguridad para aplicaciones web y AP
 
 Revisa TLS, headers de seguridad, control de acceso, rate limiting, inyección SQL,
 CORS, path traversal, archivos sensibles expuestos, documentación de API pública,
-enumeración de usuarios y (opcional) carga concurrente. Genera un reporte Markdown
-y devuelve un código de salida apto para CI/CD.
+enumeración de usuarios, XSS reflejado/DOM, subdominios, tecnologías y CVE conocidos,
+y (opcional) carga concurrente y puertos de bases de datos expuestos.
+Genera un reporte Markdown con evidencia reproducible (PoC) por cada hallazgo y
+devuelve un código de salida apto para CI/CD.
 
 ⚠️  Úsalo SOLO en sistemas propios o con autorización por escrito del dueño.
 
@@ -20,10 +22,12 @@ Códigos de salida:  0 = sin hallazgos críticos/altos · 1 = altos · 2 = crít
 import argparse
 import datetime
 import json
+import re
 import socket
 import ssl
 import sys
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
@@ -39,7 +43,7 @@ try:  # certifi viene con requests; evita fallos de CA en Python de macOS/Window
 except ImportError:  # pragma: no cover
     _CA = None
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 SEVERIDADES = ["CRITICO", "ALTO", "MEDIO", "BAJO", "INFO"]
 ICONOS = {"CRITICO": "🔴", "ALTO": "🟠", "MEDIO": "🟡", "BAJO": "🔵", "INFO": "⚪"}
@@ -74,6 +78,18 @@ PAYLOADS_SQLI = [
     "1' AND SLEEP(2)--",
 ]
 
+# Firmas de errores de motor de BD filtrados en la respuesta: permiten identificar
+# el tipo de base de datos sin más acceso que las respuestas HTTP (OWASP WSTG-INPV-05).
+FIRMAS_ERROR_SQL = {
+    "MySQL / MariaDB": ["you have an error in your sql syntax", "mysql_fetch", "warning: mysql",
+                        "mysqlsyntaxerrorexception"],
+    "PostgreSQL": ["pg_query", "pg_exec", "psqlexception", "syntax error at or near", "postgresql"],
+    "SQLite": ["sqlite3.operationalerror", "sqlite_error", "unrecognized token", "near \"\": syntax error"],
+    "SQL Server / MSSQL": ["unclosed quotation mark", "microsoft sql server", "system.data.sqlclient",
+                           "sqlsrv_"],
+    "Oracle": ["ora-00933", "ora-01756", "ora-00936", "oracle error"],
+}
+
 RUTAS_TRAVERSAL = [
     "/../../../etc/passwd",
     "/..%2F..%2Fetc%2Fpasswd",
@@ -85,12 +101,39 @@ RUTAS_DOCS = ["/docs", "/redoc", "/openapi.json", "/api/docs", "/api/v1/docs",
               "/swagger", "/swagger-ui", "/swagger.json"]
 
 ARCHIVOS_SENSIBLES = {
-    "/.env": ["=", "SECRET", "PASSWORD", "KEY"],
-    "/.git/config": ["[core]", "repositoryformatversion"],
-    "/config.json": ["password", "secret", "api_key"],
-    "/.DS_Store": ["Bud1"],
-    "/backup.sql": ["CREATE TABLE", "INSERT INTO"],
+    "/.env": [r"[A-Z_]{3,}\s*=\s*\S+", r"SECRET", r"PASSWORD", r"API_KEY"],
+    "/.git/config": [r"\[core\]", r"repositoryformatversion"],
+    "/config.json": [r'"password"', r'"secret"', r'"api_key"'],
+    "/.DS_Store": [r"Bud1"],
+    "/backup.sql": [r"CREATE TABLE", r"INSERT INTO"],
 }
+
+# Parámetros de query comunes donde probar reflexión/XSS sin tocar formularios reales.
+PARAMETROS_XSS = ["q", "search", "query", "s", "redirect", "next", "url", "callback", "return", "id", "name"]
+
+# Huellas de tecnología a partir de headers y cuerpo (no intrusivo: solo lectura de la respuesta normal)
+PATRONES_TECNOLOGIA = [
+    (re.compile(r"nginx/?([\d.]+)?", re.I), "nginx"),
+    (re.compile(r"apache/?([\d.]+)?", re.I), "Apache httpd"),
+    (re.compile(r"werkzeug/?([\d.]+)?", re.I), "Werkzeug"),
+    (re.compile(r"express", re.I), "Express"),
+    (re.compile(r"\bphp/?([\d.]+)?", re.I), "PHP"),
+    (re.compile(r"openssl/?([\d.]+)?", re.I), "OpenSSL"),
+    (re.compile(r"cloudflare", re.I), "Cloudflare"),
+    (re.compile(r"iis/?([\d.]+)?", re.I), "Microsoft IIS"),
+]
+
+COOKIES_FINGERPRINT = {
+    "phpsessid": "PHP", "jsessionid": "Java (Servlet)", "laravel_session": "Laravel",
+    "csrftoken": "Django", "connect.sid": "Express (Node.js)", "asp.net_sessionid": "ASP.NET",
+    "__cfduid": "Cloudflare", "wordpress_logged_in": "WordPress",
+}
+
+# Puertos de bases de datos / paneles que nunca deberían ser alcanzables desde internet.
+# Solo se analizan si se pasa --puertos-bd: es un connect() TCP + lectura pasiva del banner,
+# sin autenticación ni consultas, pero sigue siendo un escaneo y requiere --autorizado.
+PUERTOS_BD = {5432: "PostgreSQL", 3306: "MySQL/MariaDB", 27017: "MongoDB", 6379: "Redis",
+              1433: "SQL Server", 9200: "Elasticsearch", 11211: "Memcached"}
 
 
 class Colores:
@@ -117,6 +160,7 @@ class Auditoria:
         self.resultados = {}
         self.sesion = requests.Session()
         self.sesion.headers["User-Agent"] = "auditoria-web/%s" % __version__
+        self._base404_cache = None
 
     # ── salida ────────────────────────────────────────────────────────────────
     def _p(self, texto):
@@ -135,15 +179,187 @@ class Auditoria:
     def seccion(self, titulo):
         self._p("\n%s━━━ %s ━━━%s" % (self.c.negrita, titulo, self.c.fin))
 
-    def hallazgo(self, severidad, codigo, categoria, descripcion, recomendacion=""):
+    def hallazgo(self, severidad, codigo, categoria, descripcion, recomendacion="", evidencia=None):
         self.hallazgos.append({
             "severidad": severidad, "codigo": codigo, "categoria": categoria,
-            "descripcion": descripcion, "recomendacion": recomendacion,
+            "descripcion": descripcion, "recomendacion": recomendacion, "evidencia": evidencia,
         })
         self._p("  %s [%s] %s: %s" % (ICONOS[severidad], severidad, codigo, descripcion))
+        if evidencia and evidencia.get("curl"):
+            self.info("PoC: %s" % evidencia["curl"])
 
     def codigos(self):
         return {h["codigo"] for h in self.hallazgos}
+
+    # ── utilidades de evidencia / PoC no destructiva ────────────────────────────
+    def _curl(self, metodo, url, json_body=None, headers=None):
+        """Arma un comando curl copiar-y-pegar para que cualquiera reproduzca el hallazgo a mano."""
+        partes = ["curl -s -i -X", metodo, "'%s'" % url]
+        for k, v in (headers or {}).items():
+            partes += ["-H", "'%s: %s'" % (k, v)]
+        if json_body is not None:
+            partes += ["-H", "'Content-Type: application/json'", "-d", "'%s'" % json.dumps(json_body, ensure_ascii=False)]
+        return " ".join(partes)
+
+    def _evidencia(self, metodo, url, r, payload=None, json_body=None, headers=None, tiempo_ms=None):
+        ev = {
+            "curl": self._curl(metodo, url, json_body=json_body, headers=headers),
+            "status": r.status_code,
+            "fragmento_respuesta": (r.text or "")[:300],
+        }
+        if payload is not None:
+            ev["payload"] = payload
+        if tiempo_ms is not None:
+            ev["tiempo_ms"] = tiempo_ms
+        return ev
+
+    def _base_404(self):
+        """Respuesta base del sitio a una ruta inexistente. Sirve para detectar apps tipo SPA/
+        catch-all que devuelven HTTP 200 para cualquier ruta, la causa más común de falsos
+        positivos en escáneres automáticos (archivos sensibles, docs, path traversal)."""
+        if self._base404_cache is not None:
+            return self._base404_cache
+        ruta = "/__auditoria_inexistente_%s__" % uuid.uuid4().hex[:10]
+        try:
+            r = self.sesion.get(self.target + ruta, timeout=self.timeout, allow_redirects=False)
+            self._base404_cache = (r.status_code, len(r.content or b""))
+        except requests.RequestException:
+            self._base404_cache = (None, 0)
+        return self._base404_cache
+
+    def _es_respuesta_generica(self, r):
+        """True si la respuesta es indistinguible de la respuesta 'catch-all' del sitio a una
+        ruta que no existe (mismo status y tamaño ±15 bytes): evita marcar como hallazgo algo
+        que en realidad es el comportamiento normal de una SPA."""
+        base_status, base_len = self._base_404()
+        if base_status is None:
+            return False
+        return r.status_code == base_status and abs(len(r.content or b"") - base_len) < 15
+
+    def _firma_error_sql(self, texto):
+        t = (texto or "").lower()
+        for motor, firmas in FIRMAS_ERROR_SQL.items():
+            if any(f in t for f in firmas):
+                return motor
+        return None
+
+    # ── reconocimiento ───────────────────────────────────────────────────────
+    def enumerar_subdominios(self):
+        self.seccion("0. Subdominios (Certificate Transparency - crt.sh)")
+        dominio = urlparse(self.target).hostname
+        res = {"dominio": dominio, "subdominios": [], "error": None}
+        if not dominio or dominio.replace(".", "").isdigit() or dominio in ("localhost",) or \
+                re.match(r"^[0-9.]+$", dominio) or ":" in dominio:
+            self.info("El target es una IP/localhost; se omite la enumeración de subdominios")
+            return res
+        try:
+            r = requests.get("https://crt.sh/", params={"q": "%%.%s" % dominio, "output": "json"},
+                             timeout=25, headers={"User-Agent": self.sesion.headers["User-Agent"]})
+            r.raise_for_status()
+            entradas = r.json()
+        except Exception as e:
+            res["error"] = str(e)
+            self.aviso("No se pudo consultar crt.sh (red o límite de tasa): %s" % e)
+            return res
+        patron_host = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+        nombres = {dominio}
+        for entrada in entradas:
+            for n in str(entrada.get("name_value", "")).split("\n"):
+                n = n.strip().lower().lstrip("*.")
+                # Evita falsos positivos: nombres de CA, direcciones de correo en el SAN, o
+                # dominios distintos que casualmente terminan en la misma cadena (ej. "testexample.com"
+                # contiene "example.com" pero no es un subdominio real; por eso exige un '.' delimitador).
+                if n and (n == dominio or n.endswith("." + dominio)) and patron_host.match(n):
+                    nombres.add(n)
+        self.info("%d subdominio(s) único(s) encontrados en logs de certificados" % len(nombres))
+
+        def resolver(host):
+            try:
+                return host, socket.gethostbyname(host)
+            except OSError:
+                return host, None
+
+        with ThreadPoolExecutor(max_workers=20) as ex:
+            resueltos = list(ex.map(resolver, sorted(nombres)))
+        for host, ip in resueltos:
+            res["subdominios"].append({"host": host, "ip": ip})
+            if ip:
+                self.ok("%s → %s" % (host, ip))
+            else:
+                self.info("%s → no resuelve (CT log histórico o subdominio caído)" % host)
+        return res
+
+    def identificar_tecnologias(self):
+        self.seccion("13. Identificación de tecnologías y versiones")
+        tecnologias = {}
+        try:
+            r = self.sesion.get(self.target, timeout=self.timeout)
+        except requests.RequestException as e:
+            self.info("No se pudo identificar tecnologías: %s" % type(e).__name__)
+            return tecnologias
+        fuente = " ".join(filter(None, [r.headers.get("Server"), r.headers.get("X-Powered-By")]))
+        for patron, nombre in PATRONES_TECNOLOGIA:
+            m = patron.search(fuente)
+            if m:
+                tecnologias[nombre] = (m.group(1) or "") if m.groups() else ""
+        for c in r.cookies:
+            tec = COOKIES_FINGERPRINT.get(c.name.lower())
+            if tec:
+                tecnologias.setdefault(tec, "")
+        m = re.search(r'<meta[^>]+generator[^>]+content=["\']([^"\']+)', r.text or "", re.I)
+        if m:
+            tecnologias.setdefault(m.group(1).strip(), "")
+        if tecnologias:
+            for nombre, version in tecnologias.items():
+                self.info("Detectado: %s %s" % (nombre, version or "(versión no visible en headers)"))
+        else:
+            self.info("No se identificó tecnología específica en headers/cookies/HTML")
+        return tecnologias
+
+    def buscar_cves(self, tecnologias):
+        self.seccion("14. Búsqueda de CVE públicos (NVD)")
+        hallados = {}
+        con_version = {n: v for n, v in tecnologias.items() if v}
+        if not con_version:
+            self.info("Ninguna tecnología detectada expone una versión; se omite la búsqueda de CVE")
+            return hallados
+        for i, (nombre, version) in enumerate(con_version.items()):
+            termino = "%s %s" % (nombre, version)
+            try:
+                r = requests.get("https://services.nvd.nist.gov/rest/json/cves/2.0",
+                                 params={"keywordSearch": termino, "resultsPerPage": 5},
+                                 timeout=15, headers={"User-Agent": self.sesion.headers["User-Agent"]})
+                if r.status_code != 200:
+                    self.info("NVD respondió HTTP %d para '%s'; se omite" % (r.status_code, termino))
+                    continue
+                datos = r.json()
+                encontrados = []
+                for v in datos.get("vulnerabilities", []):
+                    cve = v.get("cve", {})
+                    desc = next((d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), "")
+                    score = None
+                    for clave in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+                        m = cve.get("metrics", {}).get(clave)
+                        if m:
+                            score = m[0]["cvssData"]["baseScore"]
+                            break
+                    encontrados.append({"id": cve.get("id"), "score": score, "resumen": desc[:220]})
+                hallados[termino] = encontrados
+                if encontrados:
+                    self.hallazgo("INFO", "CVE-01", "CVE conocidos",
+                                  "%s tiene %d CVE público(s) que coinciden por palabra clave (confirmar versión "
+                                  "exacta y aplicabilidad): %s" % (
+                                      termino, len(encontrados),
+                                      ", ".join(c["id"] for c in encontrados if c["id"])),
+                                  "Confirmar la versión exacta desplegada y aplicar los parches de seguridad correspondientes")
+                else:
+                    self.ok("%s: sin CVE encontrados en NVD por esa búsqueda" % termino)
+            except requests.RequestException as e:
+                self.info("NVD: %s al buscar '%s'" % (type(e).__name__, termino))
+            # Cortesía del límite de tasa pública de NVD sin API key (~5 peticiones/30s)
+            if i < len(con_version) - 1:
+                time.sleep(6)
+        return hallados
 
     # ── chequeos ──────────────────────────────────────────────────────────────
     def revisar_tls(self):
@@ -233,7 +449,8 @@ class Auditoria:
                 else:
                     self.hallazgo("CRITICO", "AUTH-01", "Control de acceso",
                                   "Responde sin autenticación: GET %s → HTTP %d" % (ruta, r.status_code),
-                                  "Exigir autenticación en el endpoint")
+                                  "Exigir autenticación en el endpoint",
+                                  evidencia=self._evidencia("GET", self.api + ruta, r))
             except requests.RequestException as e:
                 res[ruta] = "error"
                 self.info("GET %s → %s" % (ruta, type(e).__name__))
@@ -281,6 +498,16 @@ class Auditoria:
 
     def revisar_sqli(self):
         self.seccion("5. Inyección SQL en el login")
+        # Línea base: login inválido "normal" (sin payload) para comparar status/latencia y evitar
+        # marcar como vulnerabilidad lo que ya es el comportamiento habitual de la app.
+        marca = int(time.time())
+        try:
+            t0 = time.time()
+            base = self._login("baseline-%d@ejemplo.invalid" % marca, "incorrecta-base-%d" % marca)
+            base_status, base_ms = base.status_code, round((time.time() - t0) * 1000)
+        except requests.RequestException:
+            base_status, base_ms = None, 0
+
         res = []
         for p in PAYLOADS_SQLI:
             try:
@@ -288,18 +515,31 @@ class Auditoria:
                 r = self._login(p, p, timeout=10)
                 ms = round((time.time() - t0) * 1000)
                 res.append({"payload": p, "status": r.status_code, "ms": ms})
-                if "SLEEP" in p and ms > 1800:
+                ev = self._evidencia("POST", self.api + self.config["login"]["ruta"], r, payload=p,
+                                     json_body={self.config["login"]["campo_usuario"]: p,
+                                               self.config["login"]["campo_clave"]: p},
+                                     tiempo_ms=ms)
+                motor = self._firma_error_sql(r.text)
+                if motor:
+                    self.hallazgo("CRITICO", "SQLI-04", "Inyección SQL",
+                                  "El payload %s provoca un error de %s visible en la respuesta "
+                                  "(fuga de información del motor de base de datos)" % (p, motor),
+                                  "No exponer errores de BD al cliente; usar consultas parametrizadas/ORM",
+                                  evidencia=ev)
+                elif "SLEEP" in p and ms > 1800 and ms > base_ms + 1200:
                     self.hallazgo("CRITICO", "SQLI-01", "Inyección SQL",
-                                  "Posible inyección SQL por tiempo: %s (%d ms)" % (p, ms),
-                                  "Usar consultas parametrizadas / ORM")
-                elif r.status_code == 200:
+                                  "Posible inyección SQL por tiempo: %s (%d ms vs. %d ms de línea base)" % (
+                                      p, ms, base_ms),
+                                  "Usar consultas parametrizadas / ORM", evidencia=ev)
+                elif r.status_code == 200 and (base_status is None or r.status_code != base_status):
                     self.hallazgo("CRITICO", "SQLI-03", "Inyección SQL",
-                                  "Login aceptado con payload de inyección: %s" % p,
-                                  "Usar consultas parametrizadas y validar la entrada")
+                                  "Login aceptado con payload de inyección: %s (línea base devolvía HTTP %s)" % (
+                                      p, base_status),
+                                  "Usar consultas parametrizadas y validar la entrada", evidencia=ev)
                 elif r.status_code >= 500:
                     self.hallazgo("ALTO", "SQLI-02", "Inyección SQL",
                                   "El payload %s provoca un error del servidor (HTTP %d)" % (p, r.status_code),
-                                  "Validar la entrada y no exponer errores internos")
+                                  "Validar la entrada y no exponer errores internos", evidencia=ev)
                 else:
                     self.ok("[%s] → HTTP %d (%d ms)" % (p[:28], r.status_code, ms))
             except requests.RequestException as e:
@@ -309,24 +549,26 @@ class Auditoria:
 
     def revisar_cors(self):
         self.seccion("6. CORS")
+        origen_atacante = "https://atacante.ejemplo"
+        cabeceras = {"Origin": origen_atacante, "Access-Control-Request-Method": "POST"}
         try:
             r = self.sesion.options(self.api + self.config["login"]["ruta"], timeout=self.timeout,
-                                    headers={"Origin": "https://atacante.ejemplo",
-                                             "Access-Control-Request-Method": "POST"})
+                                    headers=cabeceras)
         except requests.RequestException as e:
             self.info("CORS: %s" % type(e).__name__)
             return {}
         acao = r.headers.get("Access-Control-Allow-Origin", "")
         acac = r.headers.get("Access-Control-Allow-Credentials", "").lower()
         res = {"allow_origin": acao, "allow_credentials": acac}
+        ev = self._evidencia("OPTIONS", self.api + self.config["login"]["ruta"], r, headers=cabeceras)
         if "atacante" in acao:
             self.hallazgo("CRITICO" if acac == "true" else "ALTO", "CORS-02", "CORS",
                           "CORS refleja cualquier origen (%s)%s" % (acao, " con credenciales" if acac == "true" else ""),
-                          "Usar una lista blanca explícita de orígenes")
+                          "Usar una lista blanca explícita de orígenes", evidencia=ev)
         elif acao == "*":
             self.hallazgo("ALTO" if acac == "true" else "MEDIO", "CORS-01", "CORS",
                           "Access-Control-Allow-Origin: * en la API",
-                          "Restringir los orígenes permitidos")
+                          "Restringir los orígenes permitidos", evidencia=ev)
         else:
             self.ok("CORS no acepta orígenes arbitrarios (Allow-Origin: %s)" % (acao or "ninguno"))
         return res
@@ -334,14 +576,16 @@ class Auditoria:
     def revisar_path_traversal(self):
         self.seccion("7. Path traversal")
         res = []
+        patron_passwd = re.compile(r"root:.*:0:0:")
         for ruta in RUTAS_TRAVERSAL:
             try:
                 r = self.sesion.get(self.target + ruta, timeout=8, allow_redirects=False)
                 res.append({"ruta": ruta, "status": r.status_code})
-                if r.status_code == 200 and "root:" in r.text:
+                if r.status_code == 200 and patron_passwd.search(r.text or "") and not self._es_respuesta_generica(r):
                     self.hallazgo("CRITICO", "PATH-01", "Path traversal",
                                   "Se leyó /etc/passwd con %s" % ruta,
-                                  "Normalizar rutas y actualizar el servidor web")
+                                  "Normalizar rutas y actualizar el servidor web",
+                                  evidencia=self._evidencia("GET", self.target + ruta, r))
                 else:
                     self.ok("%s → HTTP %d" % (ruta, r.status_code))
             except requests.RequestException as e:
@@ -356,10 +600,15 @@ class Auditoria:
             try:
                 r = self.sesion.get(self.target + ruta, timeout=8, allow_redirects=False)
                 res[ruta] = r.status_code
-                if r.status_code == 200 and any(f.lower() in r.text.lower() for f in firmas):
+                if r.status_code == 200 and self._es_respuesta_generica(r):
+                    self.info("%s → HTTP 200 pero igual a la respuesta genérica del sitio (SPA/catch-all); "
+                              "se descarta como falso positivo" % ruta)
+                    continue
+                if r.status_code == 200 and any(re.search(f, r.text or "", re.I) for f in firmas):
                     self.hallazgo("CRITICO", "FILE-01", "Información expuesta",
                                   "Archivo sensible accesible públicamente: %s" % ruta,
-                                  "Bloquear el acceso en el servidor web y rotar cualquier secreto expuesto")
+                                  "Bloquear el acceso en el servidor web y rotar cualquier secreto expuesto",
+                                  evidencia=self._evidencia("GET", self.target + ruta, r))
                 else:
                     self.ok("%s → HTTP %d" % (ruta, r.status_code))
             except requests.RequestException:
@@ -373,10 +622,14 @@ class Auditoria:
             try:
                 r = self.sesion.get(self.target + ruta, timeout=8)
                 res[ruta] = r.status_code
-                if r.status_code == 200 and any(k in r.text.lower() for k in ("swagger", "openapi", "redoc")):
+                if r.status_code == 200 and self._es_respuesta_generica(r):
+                    self.info("%s → HTTP 200 pero igual a la respuesta genérica del sitio; se descarta" % ruta)
+                    continue
+                if r.status_code == 200 and any(k in (r.text or "").lower() for k in ("swagger", "openapi", "redoc")):
                     self.hallazgo("MEDIO", "DOCS-01", "Información expuesta",
                                   "Documentación de la API accesible: %s" % ruta,
-                                  "Deshabilitarla en producción (FastAPI: docs_url=None, redoc_url=None)")
+                                  "Deshabilitarla en producción (FastAPI: docs_url=None, redoc_url=None)",
+                                  evidencia=self._evidencia("GET", self.target + ruta, r))
                 else:
                     self.ok("%s → HTTP %d" % (ruta, r.status_code))
             except requests.RequestException:
@@ -406,8 +659,100 @@ class Auditoria:
                           "Devolver siempre el mismo mensaje y tiempo de respuesta")
         return res
 
+    def revisar_xss_reflejado(self):
+        self.seccion("11. XSS reflejado en parámetros")
+        marcador = "sec" + uuid.uuid4().hex[:10]
+        payload = "<%s>" % marcador
+        res = []
+        algo_encontrado = False
+        for param in PARAMETROS_XSS:
+            try:
+                r = self.sesion.get(self.target, params={param: payload}, timeout=self.timeout)
+            except requests.RequestException:
+                continue
+            crudo = payload in (r.text or "")
+            res.append({"param": param, "reflejado_sin_escapar": crudo, "status": r.status_code})
+            if crudo and not self._es_respuesta_generica(r):
+                algo_encontrado = True
+                self.hallazgo("ALTO", "XSS-01", "XSS",
+                              "El parámetro '%s' refleja la entrada en el HTML sin escapar: %s" % (param, payload),
+                              "Codificar la salida (HTML-encode) y aplicar una Content-Security-Policy estricta",
+                              evidencia=self._evidencia("GET", r.url, r, payload=payload))
+        if not algo_encontrado:
+            self.ok("Ningún parámetro probado refleja HTML sin escapar")
+        return res
+
+    def revisar_dom_xss(self):
+        """XSS confirmado ejecutando la página en un navegador real (Chromium headless vía Playwright).
+        No destructivo: usa un <img onerror> que solo fija una variable en `window`, sin diálogos,
+        redirecciones ni envío de datos a terceros."""
+        self.seccion("12. XSS en el DOM (ejecución real en navegador)")
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.info("Playwright no está instalado; se omite la verificación DOM real. "
+                      "Instalar con: pip install playwright && playwright install chromium")
+            return {"omitido": "playwright no instalado"}
+        marcador = "domsec" + uuid.uuid4().hex[:8]
+        poc = "<img src=x onerror=\"window.__secaudit='%s'\">" % marcador
+        resultados = []
+        try:
+            with sync_playwright() as p:
+                navegador = p.chromium.launch()
+                pagina = navegador.new_page()
+                pagina.on("dialog", lambda d: d.dismiss())  # por si el sitio usa alert() propio
+                for param in PARAMETROS_XSS:
+                    url = self.target + "/?" + param + "=" + requests.utils.quote(poc, safe="")
+                    ejecutado = False
+                    try:
+                        pagina.goto(url, timeout=8000, wait_until="load")
+                        ejecutado = bool(pagina.evaluate("window.__secaudit === '%s'" % marcador))
+                    except Exception:
+                        pass
+                    resultados.append({"param": param, "ejecutado_en_dom": ejecutado})
+                    if ejecutado:
+                        self.hallazgo("CRITICO", "XSS-02", "XSS (DOM)",
+                                      "JavaScript inyectado por el parámetro '%s' se ejecutó en un navegador "
+                                      "real (DOM XSS confirmado, no solo reflejo de texto)" % param,
+                                      "Sanear la entrada antes de insertarla en el DOM; CSP sin 'unsafe-inline'",
+                                      evidencia={"url": url, "nota": "Confirmado ejecutando la página completa "
+                                                "en Chromium headless con Playwright (prueba no destructiva)"})
+                navegador.close()
+        except Exception as e:
+            self.info("Motor DOM (Playwright): %s" % e)
+            return {"error": str(e)}
+        if not any(r["ejecutado_en_dom"] for r in resultados):
+            self.ok("Ningún parámetro probado ejecuta JavaScript inyectado en el DOM")
+        return resultados
+
+    def revisar_puertos_bd(self):
+        """Connect-scan pasivo (sin autenticación ni consultas) a puertos de BD comunes.
+        Requiere --puertos-bd porque sigue siendo un escaneo de puertos."""
+        self.seccion("15. Puertos de bases de datos expuestos a internet")
+        host = urlparse(self.target).hostname
+        res = {}
+        if not host:
+            return res
+        for puerto, nombre in PUERTOS_BD.items():
+            try:
+                with socket.create_connection((host, puerto), timeout=3) as s:
+                    s.settimeout(2)
+                    try:
+                        banner = s.recv(256).decode(errors="replace").strip()
+                    except (socket.timeout, OSError):
+                        banner = ""
+                res[puerto] = {"servicio": nombre, "banner": banner}
+                self.hallazgo("CRITICO", "DB-01", "Exposición de infraestructura",
+                              "Puerto %d (%s) accesible desde internet%s" % (
+                                  puerto, nombre, (" — banner: %s" % banner[:140]) if banner else ""),
+                              "Cerrar el puerto a internet; la base de datos solo debe ser alcanzable "
+                              "desde la red interna/VPC, nunca expuesta públicamente")
+            except (OSError, socket.timeout):
+                self.ok("Puerto %d (%s): cerrado o filtrado" % (puerto, nombre))
+        return res
+
     def prueba_carga(self, concurrencia, total=None):
-        self.seccion("11. Carga concurrente (%d simultáneas)" % concurrencia)
+        self.seccion("16. Carga concurrente (%d simultáneas)" % concurrencia)
         total = total or concurrencia * 4
 
         def golpe(_):
@@ -437,8 +782,13 @@ class Auditoria:
         return res
 
     # ── orquestación ──────────────────────────────────────────────────────────
-    def ejecutar(self, carga=0):
+    def ejecutar(self, carga=0, subdominios=False, cves=False, dom_xss=False, puertos_bd=False):
+        """Los chequeos nuevos que hacen peticiones a servicios externos (crt.sh, NVD) o requieren
+        un navegador (Playwright) están desactivados por omisión para no romper usos programáticos
+        ni pruebas offline; la CLI los activa por defecto (ver --sin-subdominios/--sin-cves/--dom-xss)."""
         r = self.resultados
+        if subdominios:
+            r["subdominios"] = self.enumerar_subdominios()
         r["tls"] = self.revisar_tls()
         r["headers"] = self.revisar_headers()
         r["control_acceso"] = self.revisar_control_acceso()
@@ -449,6 +799,15 @@ class Auditoria:
         r["archivos_sensibles"] = self.revisar_archivos_sensibles()
         r["docs_api"] = self.revisar_docs_api()
         r["enumeracion"] = self.revisar_enumeracion()
+        r["xss_reflejado"] = self.revisar_xss_reflejado()
+        tecnologias = self.identificar_tecnologias()
+        r["tecnologias"] = tecnologias
+        if cves:
+            r["cves"] = self.buscar_cves(tecnologias)
+        if dom_xss:
+            r["dom_xss"] = self.revisar_dom_xss()
+        if puertos_bd:
+            r["puertos_bd"] = self.revisar_puertos_bd()
         if carga:
             r["carga"] = self.prueba_carga(carga)
         return self.hallazgos
@@ -492,6 +851,49 @@ class Auditoria:
                   for h in orden]
         else:
             L.append("✅ No se encontraron hallazgos.")
+
+        subs = self.resultados.get("subdominios", {}).get("subdominios")
+        if subs:
+            L += ["", "## Subdominios detectados (%d)" % len(subs), "",
+                  "> Fuente: logs de Certificate Transparency (crt.sh), consulta pasiva. "
+                  "'no resuelve' puede ser un certificado histórico o un subdominio dado de baja.",
+                  "", "| Subdominio | IP |", "|---|---|"]
+            L += ["| %s | %s |" % (s["host"], s["ip"] or "_no resuelve_") for s in subs]
+
+        tecnologias = self.resultados.get("tecnologias")
+        if tecnologias:
+            L += ["", "## Tecnologías detectadas", "", "| Tecnología | Versión |", "|---|---|"]
+            L += ["| %s | %s |" % (n, v or "_no visible_") for n, v in tecnologias.items()]
+
+        cves = self.resultados.get("cves")
+        if cves and any(cves.values()):
+            L += ["", "## CVE públicos relacionados", "",
+                  "> Búsqueda por palabra clave en NVD; **confirmar la versión exacta desplegada** "
+                  "antes de reportar como vulnerabilidad confirmada.", ""]
+            for termino, lista in cves.items():
+                if not lista:
+                    continue
+                L += ["**%s**" % termino, ""]
+                L += ["- `%s` (CVSS %s) — %s" % (x["id"], x["score"] if x["score"] is not None else "N/D",
+                                                 x["resumen"]) for x in lista]
+                L.append("")
+
+        evidencias = [h for h in orden if h.get("evidencia")]
+        if evidencias:
+            L += ["", "## Evidencias / Prueba de concepto (reproducir manualmente)", "",
+                  "> Cada hallazgo con evidencia trae el comando exacto para reproducirlo. Ejecútalo "
+                  "para confirmar el hallazgo antes de darlo por válido — ninguno modifica ni borra datos.",
+                  ""]
+            for h in evidencias:
+                ev = h["evidencia"]
+                L += ["### [%s] %s" % (h["codigo"], h["descripcion"]), "", "```bash", ev.get("curl", "(sin comando, ver 'nota')"), "```"]
+                if ev.get("nota"):
+                    L += ["", "_%s_" % ev["nota"]]
+                if ev.get("fragmento_respuesta"):
+                    L += ["", "Fragmento de la respuesta (HTTP %s):" % ev.get("status", "?"), "",
+                          "```", ev["fragmento_respuesta"].replace("```", "'''") or "(vacío)", "```"]
+                L.append("")
+
         recs = {}
         for h in orden:
             if h["recomendacion"]:
@@ -527,6 +929,16 @@ def main(argv=None):
     ap.add_argument("--correo-existente", help="Cuenta de prueba propia para revisar enumeración de usuarios")
     ap.add_argument("--carga", type=int, default=0, metavar="N",
                     help="Prueba de carga con N peticiones simultáneas (desactivada por defecto)")
+    ap.add_argument("--sin-subdominios", action="store_true",
+                    help="No enumerar subdominios vía Certificate Transparency (crt.sh)")
+    ap.add_argument("--sin-cves", action="store_true",
+                    help="No buscar CVE públicos (NVD) de las tecnologías detectadas")
+    ap.add_argument("--dom-xss", action="store_true",
+                    help="Confirmar XSS ejecutando el navegador real (requiere 'pip install playwright "
+                         "&& playwright install chromium'); desactivado por omisión por ser más lento")
+    ap.add_argument("--puertos-bd", action="store_true",
+                    help="Verificar si puertos comunes de bases de datos (5432, 3306, 27017, 6379...) "
+                         "están expuestos a internet (solo connect() + banner, sin autenticación)")
     ap.add_argument("--sin-color", action="store_true", help="Salida sin colores ANSI")
     ap.add_argument("--autorizado", action="store_true",
                     help="Confirmo que el sistema es mío o tengo autorización por escrito para auditarlo")
@@ -536,7 +948,8 @@ def main(argv=None):
     if not urlparse(args.target).scheme in ("http", "https"):
         ap.error("--target debe empezar con http:// o https://")
     if not args.autorizado:
-        print("⚠️  Esta herramienta envía pruebas de intrusión (SQLi, path traversal, fuerza bruta).\n"
+        print("⚠️  Esta herramienta envía pruebas de intrusión (SQLi, XSS, path traversal, fuerza bruta, "
+              "escaneo pasivo de subdominios y, opcionalmente, de puertos).\n"
               "   Úsala solo en sistemas propios o con autorización por escrito.\n"
               "   Si es tu caso, vuelve a ejecutar con --autorizado.")
         return 3
@@ -548,7 +961,8 @@ def main(argv=None):
     a = Auditoria(args.target, config, args.correo_existente, colores=not args.sin_color and sys.stdout.isatty())
     a._p("\n%s%s\n  AUDITORÍA DE SEGURIDAD · %s\n  %s\n%s%s" % (
         a.c.negrita, "=" * 60, args.target, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "=" * 60, a.c.fin))
-    a.ejecutar(carga=args.carga)
+    a.ejecutar(carga=args.carga, subdominios=not args.sin_subdominios, cves=not args.sin_cves,
+               dom_xss=args.dom_xss, puertos_bd=args.puertos_bd)
 
     a._p("\n%sRESUMEN: %s%s" % (a.c.negrita, a.estado(), a.c.fin))
     for s, n in a.conteo().items():
