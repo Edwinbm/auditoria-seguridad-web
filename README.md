@@ -35,7 +35,7 @@ una **metodología de auditoría en 9 capas**. La creé para certificar producto
 | 10 | **Enumeración de usuarios** | Mensajes de login distintos para cuentas reales e inexistentes |
 | 11 | **XSS reflejado** | Parámetros de query que devuelven HTML sin escapar |
 | 12 | **DOM: análisis estático** | Busca sumideros peligrosos (`innerHTML`, `eval`, `document.write`...) en el HTML/JS del mismo origen, sin navegador |
-| 12b | **XSS en el DOM, real** *(opcional, `--dom-xss`)* | Ejecuta la página en Chromium real (Playwright) para confirmar que el JavaScript inyectado corre de verdad, no solo que el texto se refleja |
+| 12b | **XSS en el DOM, real** *(opcional, `--dom-xss`)* | Ejecuta la página en el Chrome real del sistema (headless, vía SeleniumBase) para confirmar que el JavaScript inyectado corre de verdad, no solo que el texto se refleja |
 | 13-14 | **Tecnologías y CVE** | Identifica software/versión por headers, cookies y HTML, busca CVE públicos en el NVD y prioriza los de CVSS ≥ 7.0 con remediación inmediata concreta por tecnología |
 | 14b | **Consola Werkzeug/Flask expuesta** | Verificación activa y no destructiva de uno de los CVE críticos más comunes: la consola de depuración activa en producción (RCE sin autenticación) |
 | 15 | **Puertos de BD** *(opcional, `--puertos-bd`)* | Verifica si PostgreSQL/MySQL/Mongo/Redis/MSSQL/Elasticsearch están expuestos a internet |
@@ -93,7 +93,7 @@ protegidos, los campos del login y el honeypot opcional.
 |---|---|---|
 | `--sin-subdominios` | Desactiva la enumeración de subdominios vía crt.sh | Depende de una consulta externa (crt.sh); por omisión está **activada** |
 | `--sin-cves` | Desactiva la búsqueda de CVE en el NVD | Depende de red externa y puede tardar (límite de tasa del NVD); por omisión está **activada** |
-| `--dom-xss` | Confirma XSS ejecutando la página en Chromium real (Playwright) | Requiere `pip install playwright && playwright install chromium`; por omisión está **desactivada** |
+| `--dom-xss` | Confirma XSS ejecutando la página en el Chrome real del sistema (SeleniumBase) | Requiere `pip install seleniumbase` (usa tu Chrome ya instalado); por omisión está **desactivada** |
 | `--puertos-bd` | Verifica si puertos de BD comunes están expuestos a internet | Es un escaneo de puertos (connect + banner, sin exploits); por omisión está **desactivada** |
 | `--subdominios-completo` | Corre la batería completa de chequeos contra cada subdominio encontrado | Solo se aplica a los que resuelven a la misma IP que el target principal; por omisión solo se revisan headers/TLS |
 

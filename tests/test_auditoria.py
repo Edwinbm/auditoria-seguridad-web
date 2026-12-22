@@ -151,6 +151,35 @@ def test_dominio_reservado_se_detecta_como_no_concluyente_si_se_usara(monkeypatc
         srv.shutdown()
 
 
+def test_dom_xss_confirmado_con_navegador_real():
+    """revisar_dom_xss() usa SeleniumBase (Chrome real, headless) para confirmar ejecución, no solo
+    reflejo de texto. Se omite si no hay Chrome/SeleniumBase disponibles (ej. en CI sin navegador)."""
+    pytest.importorskip("seleniumbase")
+    srv, url = servidor_demo.iniciar("inseguro")
+    try:
+        a = auditoria_web.Auditoria(url, silencioso=True)
+        res = a.revisar_dom_xss()
+        if isinstance(res, dict) and res.get("omitido"):
+            pytest.skip("SeleniumBase instalado pero sin navegador utilizable en este entorno")
+        assert "XSS-02" in a.codigos()
+        assert any(r["ejecutado_en_dom"] for r in res)
+    finally:
+        srv.shutdown()
+
+
+def test_dom_xss_sin_falso_positivo_en_app_segura():
+    pytest.importorskip("seleniumbase")
+    srv, url = servidor_demo.iniciar("seguro")
+    try:
+        a = auditoria_web.Auditoria(url, silencioso=True)
+        res = a.revisar_dom_xss()
+        if isinstance(res, dict) and res.get("omitido"):
+            pytest.skip("SeleniumBase instalado pero sin navegador utilizable en este entorno")
+        assert "XSS-02" not in a.codigos()
+    finally:
+        srv.shutdown()
+
+
 def test_detecta_consola_werkzeug_expuesta():
     srv, url = servidor_demo.iniciar("werkzeug_debug")
     try:

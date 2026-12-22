@@ -5,6 +5,12 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) ·
 
 ## [Unreleased]
 
+### Cambiado
+- `--dom-xss` ahora usa **SeleniumBase** (Chrome real headless) en vez de Playwright. Motivo:
+  SeleniumBase maneja el Chrome que la persona ya tiene instalado — solo descarga el `chromedriver`
+  (~10 MB) — en vez de bajar un Chromium propio aparte (~300 MB con `playwright install`). Menos
+  fricción para instalar con `pip install seleniumbase` y correr una sola vez.
+
 ### Agregado
 - **Rate limiting con escalado**: si una ráfaga corta (6 intentos) no detona bloqueo, se prueba una
   ráfaga mayor (20) y, si tampoco, se verifica si el sitio dejó de responder (bloqueo a nivel de

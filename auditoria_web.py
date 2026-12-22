@@ -1021,30 +1021,34 @@ class Auditoria:
         return {n: len(u) for n, u in hallados.items()}
 
     def revisar_dom_xss(self):
-        """XSS confirmado ejecutando la página en un navegador real (Chromium headless vía Playwright).
-        No destructivo: usa un <img onerror> que solo fija una variable en `window`, sin diálogos,
-        redirecciones ni envío de datos a terceros."""
+        """XSS confirmado ejecutando la página en un navegador real (Chrome real, headless, vía
+        SeleniumBase). Se eligió SeleniumBase sobre Playwright porque maneja el Chrome que la persona
+        YA tiene instalado (solo descarga el chromedriver, ~10 MB) en vez de bajar un Chromium propio
+        (~300 MB con 'playwright install'): mucha menos fricción para quien instala esto con pip y lo
+        corre una sola vez. No destructivo: usa un <img onerror> que solo fija una variable en
+        `window`, sin diálogos, redirecciones ni envío de datos a terceros."""
         self.seccion("12. XSS en el DOM (ejecución real en navegador)")
         try:
-            from playwright.sync_api import sync_playwright
+            from seleniumbase import SB
         except ImportError:
-            self.info("Playwright no está instalado; se omite la verificación DOM real. "
-                      "Instalar con: pip install playwright && playwright install chromium")
-            return {"omitido": "playwright no instalado"}
+            self.info("SeleniumBase no está instalado; se omite la verificación DOM real. "
+                      "Instalar con: pip install seleniumbase (usa el Chrome ya instalado en el sistema)")
+            return {"omitido": "seleniumbase no instalado"}
         marcador = "domsec" + uuid.uuid4().hex[:8]
         poc = "<img src=x onerror=\"window.__secaudit='%s'\">" % marcador
         resultados = []
         try:
-            with sync_playwright() as p:
-                navegador = p.chromium.launch()
-                pagina = navegador.new_page()
-                pagina.on("dialog", lambda d: d.dismiss())  # por si el sitio usa alert() propio
+            with SB(headless=True, uc=False) as sb:
                 for param in PARAMETROS_XSS:
                     url = self.target + "/?" + param + "=" + requests.utils.quote(poc, safe="")
                     ejecutado = False
                     try:
-                        pagina.goto(url, timeout=8000, wait_until="load")
-                        ejecutado = bool(pagina.evaluate("window.__secaudit === '%s'" % marcador))
+                        sb.open(url)
+                        try:  # por si el sitio dispara un alert()/confirm() propio al cargar
+                            sb.driver.switch_to.alert.dismiss()
+                        except Exception:
+                            pass
+                        ejecutado = bool(sb.execute_script("return window.__secaudit === '%s'" % marcador))
                     except Exception:
                         pass
                     resultados.append({"param": param, "ejecutado_en_dom": ejecutado})
@@ -1054,10 +1058,9 @@ class Auditoria:
                                       "real (DOM XSS confirmado, no solo reflejo de texto)" % param,
                                       "Sanear la entrada antes de insertarla en el DOM; CSP sin 'unsafe-inline'",
                                       evidencia={"url": url, "nota": "Confirmado ejecutando la página completa "
-                                                "en Chromium headless con Playwright (prueba no destructiva)"})
-                navegador.close()
+                                                "en Chrome real headless con SeleniumBase (prueba no destructiva)"})
         except Exception as e:
-            self.info("Motor DOM (Playwright): %s" % e)
+            self.info("Motor DOM (SeleniumBase): %s" % e)
             return {"error": str(e)}
         if not any(r["ejecutado_en_dom"] for r in resultados):
             self.ok("Ningún parámetro probado ejecuta JavaScript inyectado en el DOM")
@@ -1123,7 +1126,7 @@ class Auditoria:
     def ejecutar(self, carga=0, subdominios=False, cves=False, dom_xss=False, puertos_bd=False,
                  subdominios_completo=False, sqli_tiempo=True):
         """Los chequeos nuevos que hacen peticiones a servicios externos (crt.sh, NVD) o requieren
-        un navegador (Playwright) están desactivados por omisión para no romper usos programáticos
+        un navegador (SeleniumBase) están desactivados por omisión para no romper usos programáticos
         ni pruebas offline; la CLI los activa por defecto (ver --sin-subdominios/--sin-cves/--dom-xss)."""
         r = self.resultados
         if subdominios:
@@ -1301,8 +1304,8 @@ def main(argv=None):
     ap.add_argument("--sin-cves", action="store_true",
                     help="No buscar CVE públicos (NVD) de las tecnologías detectadas")
     ap.add_argument("--dom-xss", action="store_true",
-                    help="Confirmar XSS ejecutando el navegador real (requiere 'pip install playwright "
-                         "&& playwright install chromium'); desactivado por omisión por ser más lento")
+                    help="Confirmar XSS ejecutando el Chrome real del sistema (requiere "
+                         "'pip install seleniumbase'); desactivado por omisión por ser más lento")
     ap.add_argument("--puertos-bd", action="store_true",
                     help="Verificar si puertos comunes de bases de datos (5432, 3306, 27017, 6379...) "
                          "están expuestos a internet (solo connect() + banner, sin autenticación)")
