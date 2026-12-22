@@ -2,18 +2,71 @@
 """
 auditoria_web.py: auditoría automática de seguridad para aplicaciones web y APIs REST.
 
-Revisa TLS, headers de seguridad, control de acceso, rate limiting, inyección SQL,
-CORS, path traversal, archivos sensibles expuestos, documentación de API pública,
-enumeración de usuarios, XSS reflejado/DOM, subdominios, tecnologías y CVE conocidos,
-y (opcional) carga concurrente y puertos de bases de datos expuestos.
-Genera un reporte Markdown con evidencia reproducible (PoC) por cada hallazgo y
-devuelve un código de salida apto para CI/CD.
+Qué revisa (todo corre por defecto salvo que se indique lo contrario):
+    1.  TLS / certificado: HTTP sin cifrar, versión de TLS, vencimiento del certificado.
+    2.  Headers de seguridad HTTP (HSTS, CSP, X-Frame-Options, nosniff, etc.) y fuga de
+        versión en Server/X-Powered-By.
+    3.  Control de acceso: endpoints protegidos que responden sin token.
+    4.  Rate limiting del login: ráfaga inicial, escalado a una ráfaga mayor, y detección
+        de bloqueo a nivel de red/IP aunque no devuelva 429 explícito. + honeypot anti-bots.
+    5.  Inyección SQL: booleana, por error (identifica el motor de BD) y por bypass de
+        login, siempre comparado contra una línea base.
+    5b. Inyección SQL por tiempo (multi-motor: MySQL/MariaDB, PostgreSQL, SQL Server,
+        Oracle), con payload de control y confirmación por correlación de dos delays.
+    6.  CORS: orígenes reflejados o '*', sobre todo con credenciales.
+    7.  Path traversal (con línea base anti falsos-positivos de SPA/catch-all).
+    8.  Archivos sensibles expuestos (.env, .git/config, backups) — misma línea base.
+    9.  Documentación de API pública (Swagger/ReDoc/OpenAPI) — misma línea base.
+    10. Enumeración de usuarios: mismo mensaje/tiempo para cuenta real e inexistente.
+    11. XSS reflejado en parámetros de query comunes.
+    12. DOM: análisis estático de sumideros peligrosos (innerHTML, eval, document.write,
+        dangerouslySetInnerHTML...) en el HTML/JS del mismo origen; sube de severidad si
+        no hay ninguna librería de sanitización (DOMPurify, etc.) en todo el código.
+    12b.XSS en el DOM, ejecución REAL (opcional, --dom-xss, requiere SeleniumBase): abre el
+        Chrome real del sistema en headless y confirma si el JavaScript inyectado corre de
+        verdad, no solo que el texto se refleja.
+    13. Identificación de tecnologías/versiones (headers, cookies, meta generator).
+    14. Búsqueda de CVE públicos en el NVD para cada tecnología con versión detectada.
+    14b.Verificación ACTIVA y no destructiva de la consola de depuración Werkzeug/Flask
+        expuesta en producción (RCE sin autenticación si queda activa).
+    14c.Priorización de los CVE con CVSS ≥ 7.0 (HIGH/CRITICAL) con remediación inmediata
+        concreta por tecnología.
+    0/0b.Subdominios vía Certificate Transparency (crt.sh, pasivo) + auditoría de cada uno
+        que resuelve (headers/TLS; completa con --subdominios-completo, solo si comparte
+        la misma IP que el target principal).
+    15. Puertos de bases de datos expuestos a internet (opcional, --puertos-bd).
+    16. Carga concurrente (opcional, --carga N).
+
+Genera un reporte Markdown con evidencia reproducible (PoC: comando curl + fragmento de la
+respuesta) por cada hallazgo, y devuelve un código de salida apto para CI/CD.
 
 ⚠️  Úsalo SOLO en sistemas propios o con autorización por escrito del dueño.
 
 Uso:
     python3 auditoria_web.py --target https://mi-app.com --autorizado
+
     python3 auditoria_web.py --target https://mi-app.com --config config.json --correo-existente yo@mi-app.com --carga 50 --autorizado
+
+    # Con confirmación real de XSS en el DOM (requiere: pip install seleniumbase):
+    python3 auditoria_web.py --target https://mi-app.com --dom-xss --autorizado
+
+    # Auditoría más completa: subdominios con batería completa + puertos de BD + DOM real:
+    python3 auditoria_web.py --target https://mi-app.com --subdominios-completo --puertos-bd --dom-xss --autorizado
+
+Opciones (ver también --help):
+    --target URL              Obligatorio. URL base del sitio, ej. https://mi-app.com
+    --config ARCHIVO.json      Rutas de la API/login/endpoints protegidos (config.ejemplo.json)
+    --output ARCHIVO.md        Dónde guardar el reporte (por defecto, con la fecha de hoy)
+    --correo-existente EMAIL   Cuenta de prueba propia, para el chequeo 10 (enumeración)
+    --carga N                  Prueba de carga con N peticiones simultáneas (chequeo 16)
+    --sin-subdominios          Desactiva los chequeos 0/0b (no consulta crt.sh)
+    --subdominios-completo     Batería completa (no solo headers) en cada subdominio encontrado
+    --sin-cves                 Desactiva los chequeos 14/14c (no consulta el NVD)
+    --dom-xss                  Activa el chequeo 12b (requiere 'pip install seleniumbase')
+    --puertos-bd               Activa el chequeo 15 (escaneo de puertos de BD)
+    --sin-color                Salida sin colores ANSI
+    --autorizado               Obligatorio para que corra: confirmas que tienes permiso
+    --version                  Muestra la versión e ignora todo lo demás
 
 Códigos de salida:  0 = sin hallazgos críticos/altos · 1 = altos · 2 = críticos · 3 = uso incorrecto
 """
