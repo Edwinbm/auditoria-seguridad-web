@@ -136,6 +136,12 @@ PATRONES_DOM_PELIGROSOS = [
     (re.compile(r"location\.(hash|search)\b"), "lectura de location.hash/search (revisar a dónde va)"),
 ]
 
+# Firmas de librerías de sanitización HTML conocidas. Si el bundle tiene sumideros peligrosos pero
+# NINGUNA de estas firmas, sube la confianza del hallazgo: no solo hay un sumidero, sino que no existe
+# ninguna herramienta de sanitización disponible en todo el código servido para protegerlo.
+FIRMAS_SANITIZACION = ["dompurify", "sanitize-html", "sanitizehtml", "xss(", "escapehtml",
+                       "html-escaper", "he.encode", "_.escape(", "lodash.escape", "insane("]
+
 # Huellas de tecnología a partir de headers y cuerpo (no intrusivo: solo lectura de la respuesta normal)
 PATRONES_TECNOLOGIA = [
     (re.compile(r"nginx/?([\d.]+)?", re.I), "nginx"),
@@ -984,18 +990,29 @@ class Auditoria:
             except requests.RequestException:
                 pass
         hallados = {}
+        texto_completo = ""
         for nombre_archivo, texto in fuentes:
+            texto_completo += texto.lower()
             for patron, nombre in PATRONES_DOM_PELIGROSOS:
                 n = len(patron.findall(texto))
                 if n:
                     hallados.setdefault(nombre, []).append((nombre_archivo, n))
         if hallados:
+            # Si hay sumideros peligrosos pero NINGUNA librería de sanitización en todo lo
+            # analizado, la confianza del hallazgo sube: no solo hay un sumidero, sino que no hay
+            # ninguna herramienta disponible en el código servido para protegerlo si recibe
+            # entrada controlable por el atacante.
+            sin_sanitizador = not any(f in texto_completo for f in FIRMAS_SANITIZACION)
+            nivel = "MEDIO" if sin_sanitizador else "BAJO"
+            nota_sanitizador = (" No se detectó ninguna librería de sanitización HTML (DOMPurify, "
+                               "sanitize-html, etc.) en todo el código analizado." if sin_sanitizador else "")
             for nombre, ubicaciones in hallados.items():
                 detalle = ", ".join("%s (×%d)" % (f, n) for f, n in ubicaciones)
-                self.hallazgo("BAJO", "DOM-01", "XSS (DOM, estático)",
+                self.hallazgo(nivel, "DOM-01", "XSS (DOM, estático)",
                               "Posible sumidero DOM peligroso — %s — en: %s. Revisar a mano si el dato "
                               "insertado proviene de una fuente controlable por el atacante (URL, "
-                              "postMessage, almacenamiento local)." % (nombre, detalle),
+                              "postMessage, almacenamiento local, un campo de un formulario).%s" % (
+                                  nombre, detalle, nota_sanitizador),
                               "Si la fuente es entrada del usuario, usar textContent/DOMPurify en vez de "
                               "innerHTML/eval/document.write, o confirmar con --dom-xss")
         else:

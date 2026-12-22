@@ -190,6 +190,28 @@ def test_prioriza_cves_criticos_por_cvss():
     assert "nginx" in h["recomendacion"].lower()
 
 
+def test_dom_estatico_sube_severidad_sin_sanitizador():
+    """Si hay un sumidero DOM peligroso y NINGUNA librería de sanitización en el bundle, la
+    severidad debe subir de BAJO a MEDIO (más confianza: no hay nada que lo proteja)."""
+    import types
+    a = auditoria_web.Auditoria("http://127.0.0.1", silencioso=True)
+    a.sesion.get = lambda *a_, **kw: types.SimpleNamespace(text="x.innerHTML = y;", status_code=200)
+    a.revisar_dom_estatico()
+    h = next(x for x in a.hallazgos if x["codigo"] == "DOM-01")
+    assert h["severidad"] == "MEDIO"
+    assert "ninguna librería de sanitización" in h["descripcion"]
+
+
+def test_dom_estatico_no_sube_severidad_con_dompurify():
+    import types
+    a = auditoria_web.Auditoria("http://127.0.0.1", silencioso=True)
+    a.sesion.get = lambda *a_, **kw: types.SimpleNamespace(
+        text="x.innerHTML = DOMPurify.sanitize(y);", status_code=200)
+    a.revisar_dom_estatico()
+    h = next(x for x in a.hallazgos if x["codigo"] == "DOM-01")
+    assert h["severidad"] == "BAJO"
+
+
 def test_enumerar_subdominios_omite_ips(seguro):
     a = auditoria_web.Auditoria(seguro, silencioso=True)  # seguro es http://127.0.0.1:PUERTO
     res = a.enumerar_subdominios()

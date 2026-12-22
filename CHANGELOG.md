@@ -20,6 +20,10 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) ·
   DELAY`/`DBMS_LOCK.SLEEP` por motor de BD, cada uno con un payload de control (delay=0) y
   confirmación por correlación con un segundo delay distinto, para no reportar jitter de red como
   inyección.
+- **DOM estático más preciso**: si hay un sumidero peligroso (`innerHTML`, `dangerouslySetInnerHTML`...)
+  y el código analizado no contiene NINGUNA librería de sanitización HTML conocida (DOMPurify,
+  `sanitize-html`, etc.), la severidad sube de BAJO a MEDIO: más confianza en que la entrada no se
+  limpia en ningún punto del flujo.
 - **Priorización de CVE críticos con remediación inmediata**: de los CVE que encuentra `buscar_cves`
   (NVD), los que tienen CVSS ≥ 7.0 (HIGH/CRITICAL) se destacan en una sección propia del reporte con
   la corrección exacta por tecnología (qué actualizar, qué comando, qué reiniciar). Deliberadamente
