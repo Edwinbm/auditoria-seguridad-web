@@ -22,7 +22,8 @@ HEADERS_SEGUROS = {
 
 
 def crear_manejador(modo):
-    seguro = modo == "seguro"
+    seguro = modo in ("seguro", "valida_email")
+    valida_email = modo == "valida_email"
     estado = {"intentos": 0}
     candado = threading.Lock()
 
@@ -87,6 +88,18 @@ def crear_manejador(modo):
             datos = json.loads(self.rfile.read(largo) or b"{}")
             if self.path != "/api/v1/auth/login":
                 return self.responder(404, {"detail": "Not Found"})
+            if valida_email:
+                # Simula una API (p. ej. Pydantic + email-validator con deliverability check) que
+                # rechaza dominios sin MX real -- como el dominio reservado .invalid -- ANTES de
+                # llegar a la lógica de autenticación/rate-limit. Reproduce exactamente el falso
+                # positivo encontrado en producción: los dominios .invalid nunca pasan de aquí.
+                correo = str(datos.get("email", ""))
+                if not correo.lower().endswith("@gmail.com"):
+                    return self.responder(422, {"detail": [{"msg": "value is not a valid email "
+                                                             "address: domain does not accept mail"}]})
+                with candado:
+                    estado["intentos"] += 1
+                return self.responder(401, {"detail": "Correo o contraseña incorrectos"})
             if seguro:
                 with candado:
                     estado["intentos"] += 1

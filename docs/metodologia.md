@@ -637,6 +637,7 @@ sudo fail2ban-client status nombre-auth
 | 2026-12 | Enumeración de subdominios vía crt.sh con resolución de IP (Capa 1.3) | El resumen no listaba los subdominios encontrados |
 | 2026-12 | Identificación de tecnologías/versiones y búsqueda de CVE en el NVD (Capa 3) | Faltaba vincular la tecnología detectada con CVE públicos para el reporte |
 | 2026-12 | Identificación del motor de BD por firmas de error SQL (Capa 4.1) | El tipo de base de datos no se reportaba, solo que había un posible error |
+| 2026-12 | Dominio de prueba con MX real en vez de `.invalid` para rate limiting/enumeración (Capas 4.2, 5.4) | `.invalid` es rechazado por validadores de email con deliverability check, dando falso positivo de RATE-01/AUTH-02 antes de probar el login real (hallado auditando producción) |
 
 ---
 

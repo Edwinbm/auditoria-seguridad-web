@@ -128,6 +128,15 @@ COOKIES_FINGERPRINT = {
     "__cfduid": "Cloudflare", "wordpress_logged_in": "WordPress",
 }
 
+# Dominio usado para construir correos de prueba inexistentes. OJO: los dominios reservados por
+# RFC 2606 (ejemplo.invalid, example.invalid) nunca resuelven por DNS; si la API valida el email
+# con un chequeo de deliverability (MX), los rechaza en la capa de validación (ej. HTTP 422) ANTES
+# de llegar a la lógica de autenticación o de rate limiting, dando un falso positivo (parece que no
+# hay rate limiting o que hay enumeración de usuarios, cuando en realidad nunca se probó el login
+# real). Por eso se usa un dominio con MX real: no se envía ningún correo, solo se usa como texto
+# en el cuerpo de la petición de login.
+DOMINIO_PRUEBA_VALIDO = "gmail.com"
+
 # Puertos de bases de datos / paneles que nunca deberían ser alcanzables desde internet.
 # Solo se analizan si se pasa --puertos-bd: es un connect() TCP + lectura pasiva del banner,
 # sin autenticación ni consultas, pero sigue siendo un escaneo y requiere --autorizado.
@@ -462,18 +471,31 @@ class Auditoria:
 
     def revisar_rate_limit(self):
         self.seccion("4. Rate limiting en el login")
-        codigos = []
+        codigos, cuerpos = [], []
         for i in range(self.config["intentos_rate_limit"]):
             try:
-                codigos.append(self._login("ratetest%d@ejemplo.invalid" % i, "incorrecta").status_code)
+                r = self._login("ratetest%d@%s" % (i, DOMINIO_PRUEBA_VALIDO), "incorrecta")
+                codigos.append(r.status_code)
+                cuerpos.append(r.text or "")
             except requests.RequestException:
                 codigos.append(0)  # conexión cortada: suele ser un bloqueo
+                cuerpos.append("")
             time.sleep(0.1)
         res = {"codigos": codigos}
+        # Red de seguridad anti-falso-positivo: si TODAS las respuestas son idénticas y además
+        # parecen un rechazo de formato (no de autenticación), nunca llegamos a probar el login
+        # real y el resultado no es concluyente, no una ausencia confirmada de rate limiting.
+        rechazo_formato = any(k in (cuerpos[0] if cuerpos else "").lower()
+                              for k in ("valid email", "email address", "formato de correo", "value_error"))
         if all(c in (404, 405) for c in codigos):
             self.info("No existe la ruta de login configurada; se omite")
         elif any(c in (429, 0) for c in codigos):
             self.ok("Rate limiting activo (códigos: %s)" % codigos)
+        elif len(set(codigos)) == 1 and rechazo_formato:
+            self.aviso("No concluyente: la API rechaza el formato de email de prueba (%s) antes de "
+                      "llegar a la autenticación; no se probó el rate limiting real. Ajusta el correo "
+                      "de prueba o usa --config." % codigos[0])
+            res["no_concluyente"] = True
         else:
             self.hallazgo("ALTO", "RATE-01", "Rate limiting",
                           "%d intentos de login fallidos seguidos sin bloqueo" % len(codigos),
@@ -502,7 +524,7 @@ class Auditoria:
         marca = int(time.time())
         try:
             t0 = time.time()
-            base = self._login("baseline-%d@ejemplo.invalid" % marca, "incorrecta-base-%d" % marca)
+            base = self._login("baseline-%d@%s" % (marca, DOMINIO_PRUEBA_VALIDO), "incorrecta-base-%d" % marca)
             base_status, base_ms = base.status_code, round((time.time() - t0) * 1000)
         except requests.RequestException:
             base_status, base_ms = None, 0
@@ -641,7 +663,7 @@ class Auditoria:
             self.info("Omitido: usa --correo-existente con una cuenta de prueba tuya")
             return {"omitido": True}
         try:
-            r1 = self._login("no-existe-%d@ejemplo.invalid" % int(time.time()), "incorrecta")
+            r1 = self._login("no-existe-%d@%s" % (int(time.time()), DOMINIO_PRUEBA_VALIDO), "incorrecta")
             r2 = self._login(self.correo_existente, "incorrecta-%d" % int(time.time()))
         except requests.RequestException as e:
             self.info("Enumeración: %s" % type(e).__name__)
@@ -650,12 +672,22 @@ class Auditoria:
         dif = ("códigos HTTP %d y %d" % (r2.status_code, r1.status_code)
                if r1.status_code != r2.status_code else "mensajes de error distintos")
         res = {"misma_respuesta": igual, "inexistente": r1.status_code, "existente": r2.status_code}
+        rechazo_formato = any(k in (r1.text or "").lower()
+                              for k in ("valid email", "email address", "formato de correo", "value_error"))
         if igual:
             self.ok("Misma respuesta para usuario real e inexistente")
+        elif rechazo_formato:
+            self.aviso("No concluyente: el correo de prueba '%s' fue rechazado por formato (HTTP %d), no "
+                      "se comparó contra un intento de login real" % (DOMINIO_PRUEBA_VALIDO, r1.status_code))
+            res["no_concluyente"] = True
         else:
             self.hallazgo("MEDIO", "AUTH-02", "Autenticación",
                           "El login distingue usuarios reales de inexistentes (%s)" % dif,
-                          "Devolver siempre el mismo mensaje y tiempo de respuesta")
+                          "Devolver siempre el mismo mensaje y tiempo de respuesta",
+                          evidencia=self._evidencia("POST", self.api + self.config["login"]["ruta"], r1,
+                                                     json_body={self.config["login"]["campo_usuario"]:
+                                                                "no-existe@%s" % DOMINIO_PRUEBA_VALIDO,
+                                                                self.config["login"]["campo_clave"]: "incorrecta"}))
         return res
 
     def revisar_xss_reflejado(self):

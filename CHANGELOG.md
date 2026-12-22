@@ -3,6 +3,21 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) ·
 [versionado semántico](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Corregido (falso positivo confirmado en auditoría real)
+- `RATE-01` y `AUTH-02` usaban un correo de prueba con dominio `.invalid` (reservado por RFC 2606,
+  nunca resuelve por DNS). Contra una API que valida el dominio del email (deliverability/MX check,
+  común en FastAPI + Pydantic + `email-validator`), esos intentos eran rechazados por formato
+  (HTTP 422) **antes de llegar a la lógica de autenticación o rate limiting**, dando un falso
+  positivo: parecía que no había rate limiting o que había enumeración de usuarios, cuando en
+  realidad el login real nunca se probó. Encontrado auditando un sistema real en producción.
+- Ahora se usa un dominio con MX real (`DOMINIO_PRUEBA_VALIDO`) para los correos de prueba, y si de
+  todas formas la API rechaza por formato, el resultado se marca explícitamente como **no
+  concluyente** en vez de reportarse como hallazgo con severidad ALTO/MEDIO.
+- Nuevos tests que reproducen el escenario exacto (API que valida el dominio del email) y evitan
+  que esta clase de falso positivo vuelva a colarse sin que un test lo detecte.
+
 ## [1.2.0] - 2026-12-22
 
 ### Agregado

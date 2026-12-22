@@ -114,6 +114,43 @@ def test_sqli_distingue_motor_de_base_de_datos():
     assert a._firma_error_sql("todo normal, sin errores") is None
 
 
+def test_dominio_de_prueba_valido_evita_falso_positivo_de_enumeracion():
+    """Reproduce el caso real encontrado en producción: una API que rechaza por formato (422) los
+    correos con dominio reservado .invalid, antes de llegar a la autenticación/rate-limit. Con
+    DOMINIO_PRUEBA_VALIDO (un dominio con MX real) el correo de prueba SÍ pasa la validación de
+    formato, así que:
+    - AUTH-02 (enumeración) NO debe dispararse: la API da la misma respuesta genérica a la cuenta
+      real y a la inexistente, ambas con dominio válido (antes, con '.invalid', habría comparado
+      un 422 de formato contra un 401 real y lo habría marcado como enumeración por error).
+    - RATE-01 SÍ debe dispararse: este servidor de prueba no tiene lockout real, así que es un
+      hallazgo legítimo, no un artefacto del dominio de prueba.
+    """
+    srv, url = servidor_demo.iniciar("valida_email")
+    try:
+        a = auditoria_web.Auditoria(url, correo_existente="cuenta.real@gmail.com", silencioso=True)
+        a.revisar_rate_limit()
+        a.revisar_enumeracion()
+        assert "AUTH-02" not in a.codigos(), a.hallazgos
+        assert a.resultados.get("no_concluyente") is None
+        assert "RATE-01" in a.codigos(), "con dominio válido sí debe detectar la falta real de rate limiting"
+    finally:
+        srv.shutdown()
+
+
+def test_dominio_reservado_se_detecta_como_no_concluyente_si_se_usara(monkeypatch):
+    """Si el dominio de prueba fuera reservado/no entregable (el bug original con .invalid), el
+    script debe marcarlo como no concluyente en vez de un falso positivo con confianza."""
+    monkeypatch.setattr(auditoria_web, "DOMINIO_PRUEBA_VALIDO", "ejemplo.invalid")
+    srv, url = servidor_demo.iniciar("valida_email")
+    try:
+        a = auditoria_web.Auditoria(url, silencioso=True)
+        res = a.revisar_rate_limit()
+        assert "RATE-01" not in a.codigos()
+        assert res.get("no_concluyente") is True
+    finally:
+        srv.shutdown()
+
+
 def test_enumerar_subdominios_omite_ips(seguro):
     a = auditoria_web.Auditoria(seguro, silencioso=True)  # seguro es http://127.0.0.1:PUERTO
     res = a.enumerar_subdominios()
