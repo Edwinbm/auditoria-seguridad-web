@@ -13,8 +13,7 @@ devuelve un código de salida apto para CI/CD.
 
 Uso:
     python3 auditoria_web.py --target https://mi-app.com --autorizado
-    python3 auditoria_web.py --target https://mi-app.com --config config.json \\
-        --correo-existente yo@mi-app.com --carga 50 --autorizado
+    python3 auditoria_web.py --target https://mi-app.com --config config.json --correo-existente yo@mi-app.com --carga 50 --autorizado
 
 Códigos de salida:  0 = sin hallazgos críticos/altos · 1 = altos · 2 = críticos · 3 = uso incorrecto
 """
