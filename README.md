@@ -21,19 +21,21 @@ una **metodología de auditoría en 9 capas**. La creé para certificar producto
 
 | # | Chequeo | Detecta |
 |---|---------|---------|
-| 0 | **Subdominios** | Enumera subdominios vía Certificate Transparency (crt.sh) y resuelve su IP |
+| 0 | **Subdominios** | Enumera subdominios vía Certificate Transparency (crt.sh), resuelve su IP y **audita cada uno** (headers/TLS; completo con `--subdominios-completo`) |
 | 1 | **TLS** | HTTP sin cifrar, TLS < 1.2, certificados inválidos o por vencer |
 | 2 | **Headers HTTP** | Falta de HSTS, CSP, X-Frame-Options, etc.; `Server`/`X-Powered-By` que revelan versiones |
 | 3 | **Control de acceso** | Endpoints privados que responden sin token (OWASP A01) |
-| 4 | **Rate limiting** | Login sin límite de intentos (fuerza bruta) y honeypot anti-bots |
-| 5 | **Inyección SQL** | Booleana, por error (con identificación del motor de BD), *time-based* y por bypass de login, comparando siempre contra una línea base (OWASP A03) |
+| 4 | **Rate limiting** | Login sin límite de intentos; escala a una ráfaga mayor y detecta bloqueo de red/IP antes de reportar falsa ausencia de protección; honeypot anti-bots |
+| 5 | **Inyección SQL** | Booleana, por error (con identificación del motor de BD) y por bypass de login, comparando siempre contra una línea base (OWASP A03) |
+| 5b | **Inyección SQL por tiempo** | `SLEEP`/`pg_sleep`/`WAITFOR DELAY`/`DBMS_LOCK.SLEEP` por motor, con payload de control y confirmación por correlación de dos delays distintos |
 | 6 | **CORS** | Orígenes reflejados o `*`, sobre todo con credenciales |
 | 7 | **Path traversal** | Lectura de `/etc/passwd` con rutas codificadas |
 | 8 | **Archivos sensibles** | `.env`, `.git/config`, respaldos SQL expuestos |
 | 9 | **Docs de API** | Swagger / ReDoc / OpenAPI públicos en producción |
 | 10 | **Enumeración de usuarios** | Mensajes de login distintos para cuentas reales e inexistentes |
 | 11 | **XSS reflejado** | Parámetros de query que devuelven HTML sin escapar |
-| 12 | **XSS en el DOM** *(opcional, `--dom-xss`)* | Ejecuta la página en Chromium real (Playwright) para confirmar que el JavaScript inyectado corre de verdad, no solo que el texto se refleja |
+| 12 | **DOM: análisis estático** | Busca sumideros peligrosos (`innerHTML`, `eval`, `document.write`...) en el HTML/JS del mismo origen, sin navegador |
+| 12b | **XSS en el DOM, real** *(opcional, `--dom-xss`)* | Ejecuta la página en Chromium real (Playwright) para confirmar que el JavaScript inyectado corre de verdad, no solo que el texto se refleja |
 | 13-14 | **Tecnologías y CVE** | Identifica software/versión por headers, cookies y HTML, y busca CVE públicos en el NVD |
 | 15 | **Puertos de BD** *(opcional, `--puertos-bd`)* | Verifica si PostgreSQL/MySQL/Mongo/Redis/MSSQL/Elasticsearch están expuestos a internet |
 | 16 | **Carga** *(opcional, `--carga`)* | Errores 5xx y latencia P95 con peticiones concurrentes |
@@ -92,6 +94,7 @@ protegidos, los campos del login y el honeypot opcional.
 | `--sin-cves` | Desactiva la búsqueda de CVE en el NVD | Depende de red externa y puede tardar (límite de tasa del NVD); por omisión está **activada** |
 | `--dom-xss` | Confirma XSS ejecutando la página en Chromium real (Playwright) | Requiere `pip install playwright && playwright install chromium`; por omisión está **desactivada** |
 | `--puertos-bd` | Verifica si puertos de BD comunes están expuestos a internet | Es un escaneo de puertos (connect + banner, sin exploits); por omisión está **desactivada** |
+| `--subdominios-completo` | Corre la batería completa de chequeos contra cada subdominio encontrado | Solo se aplica a los que resuelven a la misma IP que el target principal; por omisión solo se revisan headers/TLS |
 
 ### Códigos de salida (para CI/CD)
 

@@ -74,8 +74,20 @@ PAYLOADS_SQLI = [
     "' UNION SELECT 1,2,3--",
     "1; DROP TABLE users--",
     "' OR 1=1#",
-    "1' AND SLEEP(2)--",
 ]
+
+# Plantillas de inyección por tiempo, una por motor de BD, con "{d}" como los segundos de retraso.
+# Se usan SIEMPRE en pareja control (d=0, debe responder rápido) vs. prueba (d=N) y se confirma con
+# un segundo delay distinto antes de reportar: así se descarta jitter de red y falsos positivos
+# (ver revisar_sqli_tiempo). Delays cortos (pocos segundos) para no generar carga real en el target.
+PAYLOADS_SQLI_TIEMPO = {
+    "MySQL / MariaDB": "' AND SLEEP({d})-- -",
+    "PostgreSQL": "'; SELECT pg_sleep({d})-- -",
+    "SQL Server / MSSQL": "'; WAITFOR DELAY '0:0:{d:02d}'--",
+    "Oracle": "' AND 1=DBMS_LOCK.SLEEP({d})-- -",
+    # SQLite no tiene sleep nativo y simularlo requiere cómputo pesado (riesgo de carga real para
+    # el servidor); se omite deliberadamente del time-based.
+}
 
 # Firmas de errores de motor de BD filtrados en la respuesta: permiten identificar
 # el tipo de base de datos sin más acceso que las respuestas HTTP (OWASP WSTG-INPV-05).
@@ -109,6 +121,20 @@ ARCHIVOS_SENSIBLES = {
 
 # Parámetros de query comunes donde probar reflexión/XSS sin tocar formularios reales.
 PARAMETROS_XSS = ["q", "search", "query", "s", "redirect", "next", "url", "callback", "return", "id", "name"]
+
+# Patrones de "sumidero" DOM peligroso: análisis estático del HTML/JS servido, sin navegador.
+# No prueba que sean explotables (para eso está --dom-xss con Playwright); solo señala dónde
+# mirar a mano. Deliberadamente no sigue scripts de terceros/CDN para no generarles tráfico.
+PATRONES_DOM_PELIGROSOS = [
+    (re.compile(r"\.innerHTML\s*="), "asignación directa a .innerHTML"),
+    (re.compile(r"\.outerHTML\s*="), "asignación directa a .outerHTML"),
+    (re.compile(r"document\.write(ln)?\s*\("), "document.write()"),
+    (re.compile(r"(?<!\.)\beval\s*\("), "eval()"),
+    (re.compile(r"dangerouslySetInnerHTML"), "dangerouslySetInnerHTML (React, sin sanitizar)"),
+    (re.compile(r"\$\([^)]*\)\s*\.\s*html\s*\("), "jQuery .html() con contenido dinámico"),
+    (re.compile(r"\bnew Function\s*\("), "new Function() (equivalente a eval)"),
+    (re.compile(r"location\.(hash|search)\b"), "lectura de location.hash/search (revisar a dónde va)"),
+]
 
 # Huellas de tecnología a partir de headers y cuerpo (no intrusivo: solo lectura de la respuesta normal)
 PATRONES_TECNOLOGIA = [
@@ -297,6 +323,67 @@ class Auditoria:
                 self.info("%s → no resuelve (CT log histórico o subdominio caído)" % host)
         return res
 
+    def auditar_subdominios(self, subdominios, completo=False):
+        """Revisa cada subdominio que SÍ resolvió (se descartan los que no, y el dominio raíz que ya
+        se audita como target principal). Por omisión es una revisión ligera y no intrusiva (TLS +
+        headers de seguridad). Con completo=True (--subdominios-completo) corre la batería completa
+        de chequeos -- pero SOLO contra los que resuelven a la MISMA IP que el target principal, para
+        no lanzar pruebas de intrusión contra infraestructura que podría ser de un tercero (p. ej. un
+        proveedor de correo/CDN) sin que esa autorización cubra ese otro sistema."""
+        self.seccion("0b. Revisión de subdominios encontrados")
+        dominio_principal = urlparse(self.target).hostname
+        try:
+            ip_principal = socket.gethostbyname(dominio_principal) if dominio_principal else None
+        except OSError:
+            ip_principal = None
+        resultados = {}
+        for entrada in subdominios:
+            host, ip = entrada["host"], entrada["ip"]
+            if not ip or host == dominio_principal:
+                continue
+            url_sub = "https://%s" % host
+            mismo_servidor = ip == ip_principal
+            info = {"ip": ip, "mismo_servidor": mismo_servidor}
+            try:
+                r = requests.get(url_sub, timeout=8, allow_redirects=True,
+                                 headers={"User-Agent": self.sesion.headers["User-Agent"]})
+                info["status"] = r.status_code
+                info["server"] = r.headers.get("Server", "")
+                faltan = [h for h in HEADERS_REQUERIDOS if not r.headers.get(h)]
+                if faltan:
+                    self.hallazgo("MEDIO" if mismo_servidor else "BAJO", "SUB-01", "Subdominios",
+                                  "%s no tiene %d header(s) de seguridad: %s" % (host, len(faltan), ", ".join(faltan)),
+                                  "Aplicar los mismos headers de seguridad que el dominio principal",
+                                  evidencia=self._evidencia("GET", url_sub, r))
+                else:
+                    self.ok("%s: headers de seguridad presentes" % host)
+            except requests.RequestException as e:
+                info["status"] = "error: %s" % type(e).__name__
+                self.info("%s: %s" % (host, type(e).__name__))
+                resultados[host] = info
+                continue
+            if completo:
+                if not mismo_servidor:
+                    self.aviso("%s resuelve a una IP distinta (%s) de la del target principal (%s); se omite "
+                              "la auditoría completa -- podría ser infraestructura de un tercero (correo, CDN, "
+                              "SaaS) no cubierta por tu autorización. Audítalo aparte con --target si es tuyo."
+                              % (host, ip, ip_principal))
+                else:
+                    self.info("Auditoría completa de %s (--subdominios-completo)..." % host)
+                    sub = Auditoria(url_sub, self.config, self.correo_existente,
+                                    silencioso=self.silencioso, colores=False)
+                    sub.sesion.headers["User-Agent"] = self.sesion.headers["User-Agent"]
+                    sub.ejecutar(subdominios=False, cves=False)
+                    for h in sub.hallazgos:
+                        h2 = dict(h)
+                        h2["descripcion"] = "[%s] %s" % (host, h2["descripcion"])
+                        self.hallazgos.append(h2)
+                    info["hallazgos_propios"] = len(sub.hallazgos)
+            resultados[host] = info
+        if not resultados:
+            self.info("No hay subdominios que resuelvan (aparte del dominio principal) para revisar")
+        return resultados
+
     def identificar_tecnologias(self):
         self.seccion("13. Identificación de tecnologías y versiones")
         tecnologias = {}
@@ -469,18 +556,22 @@ class Auditoria:
         return self.sesion.post(self.api + l["ruta"], timeout=timeout or self.timeout,
                                 json={l["campo_usuario"]: usuario, l["campo_clave"]: clave})
 
-    def revisar_rate_limit(self):
-        self.seccion("4. Rate limiting en el login")
+    def _rafaga_login(self, n, pausa=0.1):
         codigos, cuerpos = [], []
-        for i in range(self.config["intentos_rate_limit"]):
+        for i in range(n):
             try:
-                r = self._login("ratetest%d@%s" % (i, DOMINIO_PRUEBA_VALIDO), "incorrecta")
+                r = self._login("ratetest%d-%d@%s" % (n, i, DOMINIO_PRUEBA_VALIDO), "incorrecta")
                 codigos.append(r.status_code)
                 cuerpos.append(r.text or "")
             except requests.RequestException:
                 codigos.append(0)  # conexión cortada: suele ser un bloqueo
                 cuerpos.append("")
-            time.sleep(0.1)
+            time.sleep(pausa)
+        return codigos, cuerpos
+
+    def revisar_rate_limit(self):
+        self.seccion("4. Rate limiting en el login")
+        codigos, cuerpos = self._rafaga_login(self.config["intentos_rate_limit"])
         res = {"codigos": codigos}
         # Red de seguridad anti-falso-positivo: si TODAS las respuestas son idénticas y además
         # parecen un rechazo de formato (no de autenticación), nunca llegamos a probar el login
@@ -497,9 +588,32 @@ class Auditoria:
                       "de prueba o usa --config." % codigos[0])
             res["no_concluyente"] = True
         else:
-            self.hallazgo("ALTO", "RATE-01", "Rate limiting",
-                          "%d intentos de login fallidos seguidos sin bloqueo" % len(codigos),
-                          "Limitar intentos por IP/usuario (ej. 5/min) y bloquear con fail2ban")
+            # El umbral de bloqueo puede ser más alto que la ráfaga inicial (p. ej. protección por
+            # volumen a nivel de WAF/CDN/firewall, no solo por intentos de login). Antes de concluir
+            # que no hay protección, se prueba una ráfaga mayor y, si tampoco la detona, se verifica
+            # si el sitio directamente dejó de responder (bloqueo de red/IP sin 429 explícito).
+            self.info("Sin bloqueo en %d intentos; probando una ráfaga mayor (umbral más alto)..." % len(codigos))
+            codigos2, _ = self._rafaga_login(20, pausa=0.05)
+            res["codigos_escalado"] = codigos2
+            if any(c in (429, 0) for c in codigos2):
+                self.ok("Rate limiting activo con un umbral más alto (bloqueado dentro de %d intentos)"
+                       % len(codigos2))
+            else:
+                try:
+                    requests.get(self.target, timeout=6,
+                                headers={"User-Agent": self.sesion.headers["User-Agent"]})
+                    bloqueo_red = False
+                except requests.RequestException:
+                    bloqueo_red = True
+                if bloqueo_red:
+                    self.ok("El sitio dejó de responder tras la ráfaga: bloqueo a nivel de red/IP detectado "
+                           "(protección activa aunque no devuelve 429 explícito en el login)")
+                    res["bloqueo_red"] = True
+                else:
+                    self.hallazgo("ALTO", "RATE-01", "Rate limiting",
+                                  "%d+%d intentos de login fallidos seguidos sin bloqueo (ni 429 ni corte de red)"
+                                  % (len(codigos), len(codigos2)),
+                                  "Limitar intentos por IP/usuario (ej. 5/min) y bloquear con fail2ban")
         hp = self.config.get("honeypot")
         if hp:
             datos = dict(hp.get("datos", {}))
@@ -547,11 +661,6 @@ class Auditoria:
                                   "(fuga de información del motor de base de datos)" % (p, motor),
                                   "No exponer errores de BD al cliente; usar consultas parametrizadas/ORM",
                                   evidencia=ev)
-                elif "SLEEP" in p and ms > 1800 and ms > base_ms + 1200:
-                    self.hallazgo("CRITICO", "SQLI-01", "Inyección SQL",
-                                  "Posible inyección SQL por tiempo: %s (%d ms vs. %d ms de línea base)" % (
-                                      p, ms, base_ms),
-                                  "Usar consultas parametrizadas / ORM", evidencia=ev)
                 elif r.status_code == 200 and (base_status is None or r.status_code != base_status):
                     self.hallazgo("CRITICO", "SQLI-03", "Inyección SQL",
                                   "Login aceptado con payload de inyección: %s (línea base devolvía HTTP %s)" % (
@@ -567,6 +676,57 @@ class Auditoria:
                 res.append({"payload": p, "status": "bloqueado"})
                 self.info("[%s] → %s (posiblemente bloqueado)" % (p[:28], type(e).__name__))
         return res
+
+    def revisar_sqli_tiempo(self, segundos=3):
+        """Inyección SQL por tiempo, una plantilla por motor de BD. Cada motor se prueba con un
+        payload de CONTROL (delay=0, debe responder rápido) y uno de PRUEBA (delay=N segundos); si
+        el de prueba tarda de verdad ~N segundos más, se confirma con un SEGUNDO delay distinto
+        (1 segundo) y se exige que el tiempo total escale con el delay inyectado antes de reportar.
+        Esta correlación de dos delays es lo que separa una inyección real de un pico de latencia
+        de red (el mismo criterio que usan sqlmap y otras herramientas de pentest)."""
+        self.seccion("5b. Inyección SQL por tiempo (multi-motor, con confirmación por correlación)")
+        ruta = self.api + self.config["login"]["ruta"]
+        campo_u, campo_c = self.config["login"]["campo_usuario"], self.config["login"]["campo_clave"]
+        resultados = []
+        for motor, plantilla in PAYLOADS_SQLI_TIEMPO.items():
+            control, prueba = plantilla.format(d=0), plantilla.format(d=segundos)
+            try:
+                t0 = time.time()
+                self._login(control, control, timeout=10)
+                ms_control = round((time.time() - t0) * 1000)
+                t0 = time.time()
+                r = self._login(prueba, prueba, timeout=segundos + 8)
+                ms_prueba = round((time.time() - t0) * 1000)
+            except requests.RequestException as e:
+                self.info("%s: %s (posiblemente bloqueado)" % (motor, type(e).__name__))
+                continue
+            resultados.append({"motor": motor, "control_ms": ms_control, "prueba_ms": ms_prueba})
+            retraso = ms_prueba - ms_control
+            if retraso > segundos * 800:  # al menos ~80% del delay inyectado se reflejó en el tiempo
+                prueba2 = plantilla.format(d=1)
+                try:
+                    t0 = time.time()
+                    self._login(prueba2, prueba2, timeout=9)
+                    ms_prueba2 = round((time.time() - t0) * 1000)
+                except requests.RequestException:
+                    ms_prueba2 = 0
+                # El delay de 1s debe ser claramente menor que el de `segundos`s: si escala con el
+                # parámetro inyectado, es una inyección real, no una app que siempre responde lento.
+                if 0 < ms_prueba2 < ms_prueba - (segundos - 1) * 600:
+                    self.hallazgo("CRITICO", "SQLI-05", "Inyección SQL (tiempo)",
+                                  "Confirmado por tiempo en %s: control %dms, delay de %ds → %dms, delay de "
+                                  "1s → %dms (el tiempo de respuesta escala con el delay inyectado)" % (
+                                      motor, ms_control, segundos, ms_prueba, ms_prueba2),
+                                  "Usar consultas parametrizadas/ORM; nunca concatenar entrada del usuario en SQL",
+                                  evidencia=self._evidencia("POST", ruta, r, payload=prueba,
+                                                            json_body={campo_u: prueba, campo_c: prueba},
+                                                            tiempo_ms=ms_prueba))
+                else:
+                    self.aviso("%s: retraso de %dms con el payload, pero no se confirmó que escale con el "
+                              "delay inyectado (probable latencia de red, no inyección)" % (motor, retraso))
+            else:
+                self.ok("%s: sin retraso significativo (control %dms, prueba %dms)" % (motor, ms_control, ms_prueba))
+        return resultados
 
     def revisar_cors(self):
         self.seccion("6. CORS")
@@ -713,6 +873,55 @@ class Auditoria:
             self.ok("Ningún parámetro probado refleja HTML sin escapar")
         return res
 
+    def revisar_dom_estatico(self):
+        """Busca patrones de sumidero DOM peligroso (innerHTML, eval, document.write...) en el HTML
+        y en los scripts del MISMO origen (nunca descarga JS de terceros/CDN). No ejecuta nada ni
+        prueba que sea explotable -- es una lectura estática para saber dónde mirar a mano; la
+        confirmación real de ejecución está en revisar_dom_xss (--dom-xss, con navegador)."""
+        self.seccion("12. DOM: fuentes y sumideros peligrosos (análisis estático)")
+        try:
+            r = self.sesion.get(self.target, timeout=self.timeout)
+        except requests.RequestException as e:
+            self.info("No se pudo leer el HTML para el análisis de DOM: %s" % type(e).__name__)
+            return {}
+        origen = urlparse(self.target).hostname
+        fuentes = [("HTML principal", r.text or "")]
+        for m in re.finditer(r'<script[^>]+src=["\']([^"\']+)["\']', r.text or "", re.I):
+            src = m.group(1)
+            if src.startswith("http"):
+                url_js = src
+            elif src.startswith("/"):
+                url_js = urlparse(self.target)._replace(path=src, query="", fragment="").geturl()
+            else:
+                url_js = self.target + "/" + src
+            if urlparse(url_js).hostname != origen:
+                continue  # script de terceros/CDN: no se descarga para no generarle tráfico
+            try:
+                rjs = self.sesion.get(url_js, timeout=8)
+                if rjs.status_code == 200 and rjs.text:
+                    fuentes.append((src, rjs.text))
+            except requests.RequestException:
+                pass
+        hallados = {}
+        for nombre_archivo, texto in fuentes:
+            for patron, nombre in PATRONES_DOM_PELIGROSOS:
+                n = len(patron.findall(texto))
+                if n:
+                    hallados.setdefault(nombre, []).append((nombre_archivo, n))
+        if hallados:
+            for nombre, ubicaciones in hallados.items():
+                detalle = ", ".join("%s (×%d)" % (f, n) for f, n in ubicaciones)
+                self.hallazgo("BAJO", "DOM-01", "XSS (DOM, estático)",
+                              "Posible sumidero DOM peligroso — %s — en: %s. Revisar a mano si el dato "
+                              "insertado proviene de una fuente controlable por el atacante (URL, "
+                              "postMessage, almacenamiento local)." % (nombre, detalle),
+                              "Si la fuente es entrada del usuario, usar textContent/DOMPurify en vez de "
+                              "innerHTML/eval/document.write, o confirmar con --dom-xss")
+        else:
+            self.ok("Sin patrones de sumidero DOM peligroso evidentes en el HTML/JS del mismo origen "
+                    "(análisis estático; no reemplaza la confirmación real con --dom-xss)")
+        return {n: len(u) for n, u in hallados.items()}
+
     def revisar_dom_xss(self):
         """XSS confirmado ejecutando la página en un navegador real (Chromium headless vía Playwright).
         No destructivo: usa un <img onerror> que solo fija una variable en `window`, sin diálogos,
@@ -813,24 +1022,30 @@ class Auditoria:
         return res
 
     # ── orquestación ──────────────────────────────────────────────────────────
-    def ejecutar(self, carga=0, subdominios=False, cves=False, dom_xss=False, puertos_bd=False):
+    def ejecutar(self, carga=0, subdominios=False, cves=False, dom_xss=False, puertos_bd=False,
+                 subdominios_completo=False, sqli_tiempo=True):
         """Los chequeos nuevos que hacen peticiones a servicios externos (crt.sh, NVD) o requieren
         un navegador (Playwright) están desactivados por omisión para no romper usos programáticos
         ni pruebas offline; la CLI los activa por defecto (ver --sin-subdominios/--sin-cves/--dom-xss)."""
         r = self.resultados
         if subdominios:
             r["subdominios"] = self.enumerar_subdominios()
+            r["subdominios_auditoria"] = self.auditar_subdominios(
+                r["subdominios"].get("subdominios", []), completo=subdominios_completo)
         r["tls"] = self.revisar_tls()
         r["headers"] = self.revisar_headers()
         r["control_acceso"] = self.revisar_control_acceso()
         r["rate_limit"] = self.revisar_rate_limit()
         r["sqli"] = self.revisar_sqli()
+        if sqli_tiempo:
+            r["sqli_tiempo"] = self.revisar_sqli_tiempo()
         r["cors"] = self.revisar_cors()
         r["path_traversal"] = self.revisar_path_traversal()
         r["archivos_sensibles"] = self.revisar_archivos_sensibles()
         r["docs_api"] = self.revisar_docs_api()
         r["enumeracion"] = self.revisar_enumeracion()
         r["xss_reflejado"] = self.revisar_xss_reflejado()
+        r["dom_estatico"] = self.revisar_dom_estatico()
         tecnologias = self.identificar_tecnologias()
         r["tecnologias"] = tecnologias
         if cves:
@@ -961,7 +1176,10 @@ def main(argv=None):
     ap.add_argument("--carga", type=int, default=0, metavar="N",
                     help="Prueba de carga con N peticiones simultáneas (desactivada por defecto)")
     ap.add_argument("--sin-subdominios", action="store_true",
-                    help="No enumerar subdominios vía Certificate Transparency (crt.sh)")
+                    help="No enumerar subdominios vía Certificate Transparency (crt.sh), ni revisarlos")
+    ap.add_argument("--subdominios-completo", action="store_true",
+                    help="Correr la batería completa de chequeos (no solo headers/TLS) contra cada "
+                         "subdominio encontrado que resuelva a la MISMA IP que el target principal")
     ap.add_argument("--sin-cves", action="store_true",
                     help="No buscar CVE públicos (NVD) de las tecnologías detectadas")
     ap.add_argument("--dom-xss", action="store_true",
@@ -993,7 +1211,8 @@ def main(argv=None):
     a._p("\n%s%s\n  AUDITORÍA DE SEGURIDAD · %s\n  %s\n%s%s" % (
         a.c.negrita, "=" * 60, args.target, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "=" * 60, a.c.fin))
     a.ejecutar(carga=args.carga, subdominios=not args.sin_subdominios, cves=not args.sin_cves,
-               dom_xss=args.dom_xss, puertos_bd=args.puertos_bd)
+               dom_xss=args.dom_xss, puertos_bd=args.puertos_bd,
+               subdominios_completo=args.subdominios_completo)
 
     a._p("\n%sRESUMEN: %s%s" % (a.c.negrita, a.estado(), a.c.fin))
     for s, n in a.conteo().items():

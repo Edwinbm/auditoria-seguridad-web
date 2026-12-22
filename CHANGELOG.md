@@ -5,6 +5,22 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) ·
 
 ## [Unreleased]
 
+### Agregado
+- **Rate limiting con escalado**: si una ráfaga corta (6 intentos) no detona bloqueo, se prueba una
+  ráfaga mayor (20) y, si tampoco, se verifica si el sitio dejó de responder (bloqueo a nivel de
+  red/IP, por ejemplo WAF/CDN por volumen) antes de reportar `RATE-01` con falsa confianza.
+- **Auditoría automática de los subdominios encontrados**: cada subdominio que resuelve se revisa
+  (TLS/headers de seguridad, `SUB-01`); con `--subdominios-completo` corre la batería completa de
+  chequeos, pero solo contra los que resuelven a la misma IP que el target principal (para no
+  auditar infraestructura de un tercero sin que la autorización lo cubra).
+- **Análisis estático del DOM** (`DOM-01`, siempre activo): busca patrones de sumidero peligroso
+  (`innerHTML`, `eval`, `document.write`, `dangerouslySetInnerHTML`...) en el HTML y los scripts del
+  mismo origen, sin necesitar navegador. Complementa a `--dom-xss` (ejecución real con Playwright).
+- **Inyección SQL por tiempo multi-motor** (`SQLI-05`): payloads de `SLEEP`/`pg_sleep`/`WAITFOR
+  DELAY`/`DBMS_LOCK.SLEEP` por motor de BD, cada uno con un payload de control (delay=0) y
+  confirmación por correlación con un segundo delay distinto, para no reportar jitter de red como
+  inyección.
+
 ### Corregido (falso positivo confirmado en auditoría real)
 - `RATE-01` y `AUTH-02` usaban un correo de prueba con dominio `.invalid` (reservado por RFC 2606,
   nunca resuelve por DNS). Contra una API que valida el dominio del email (deliverability/MX check,
