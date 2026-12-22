@@ -1,1 +1,6 @@
 requests>=2.28
+
+# Opcional, solo para --dom-xss (confirmación de XSS ejecutando un navegador real):
+#   pip install seleniumbase
+# Usa el Chrome que ya tengas instalado (solo descarga el chromedriver, ~10 MB) en vez de un
+# navegador propio aparte.

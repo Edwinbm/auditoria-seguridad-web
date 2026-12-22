@@ -22,7 +22,9 @@ HEADERS_SEGUROS = {
 
 
 def crear_manejador(modo):
-    seguro = modo == "seguro"
+    seguro = modo in ("seguro", "valida_email")
+    valida_email = modo == "valida_email"
+    debug_expuesto = modo == "werkzeug_debug"
     estado = {"intentos": 0}
     candado = threading.Lock()
 
@@ -50,19 +52,35 @@ def crear_manejador(modo):
 
         def do_GET(self):
             p = self.path
-            if p == "/":
+            if p.startswith("/"):
+                ruta, _, qs = p.partition("?")
+            else:
+                ruta, qs = p, ""
+            if ruta == "/" and not seguro and "sec" in qs and "%3C" in qs.upper():
+                # Simula una app vulnerable a XSS reflejado: vuelca el query string sin escapar.
+                import urllib.parse as _u
+                params = _u.parse_qs(qs)
+                reflejo = next(iter(params.values()), [""])[0]
+                return self.responder(200, "<h1>App demo</h1><div>%s</div>" % reflejo, "text/html")
+            if ruta == "/":
                 return self.responder(200, "<h1>App demo</h1>", "text/html")
+            if debug_expuesto:
+                # Simula la consola de depuración de Werkzeug/Flask activa en producción (debug=True):
+                # cualquier ruta inexistente dispara el traceback interactivo en vez de un 404 normal.
+                return self.responder(500, "<html><body><div class=\"traceback\">"
+                                      "Werkzeug Debugger</div><img src=\"?__debugger__=yes&cmd=resource"
+                                      "&f=console.png\"></body></html>", "text/html")
             if seguro:
-                if p.startswith("/api/v1/"):
+                if ruta.startswith("/api/v1/"):
                     return self.responder(401, {"detail": "No autenticado"})
                 return self.responder(404, {"detail": "Not Found"})
-            if "etc" in p and "passwd" in p:
+            if "etc" in ruta and "passwd" in ruta:
                 return self.responder(200, "root:x:0:0:root:/root:/bin/bash\n", "text/plain")
-            if p == "/.env":
+            if ruta == "/.env":
                 return self.responder(200, "SECRET_KEY=cambiame\nDB_PASSWORD=postgres\n", "text/plain")
-            if p == "/docs":
+            if ruta == "/docs":
                 return self.responder(200, "<html>Swagger UI openapi</html>", "text/html")
-            if p in ("/api/v1/auth/me", "/api/v1/users/"):
+            if ruta in ("/api/v1/auth/me", "/api/v1/users/"):
                 return self.responder(200, [{"id": 1, "email": CUENTA_DEMO}])
             return self.responder(404, {"detail": "Not Found"})
 
@@ -77,6 +95,18 @@ def crear_manejador(modo):
             datos = json.loads(self.rfile.read(largo) or b"{}")
             if self.path != "/api/v1/auth/login":
                 return self.responder(404, {"detail": "Not Found"})
+            if valida_email:
+                # Simula una API (p. ej. Pydantic + email-validator con deliverability check) que
+                # rechaza dominios sin MX real -- como el dominio reservado .invalid -- ANTES de
+                # llegar a la lógica de autenticación/rate-limit. Reproduce exactamente el falso
+                # positivo encontrado en producción: los dominios .invalid nunca pasan de aquí.
+                correo = str(datos.get("email", ""))
+                if not correo.lower().endswith("@gmail.com"):
+                    return self.responder(422, {"detail": [{"msg": "value is not a valid email "
+                                                             "address: domain does not accept mail"}]})
+                with candado:
+                    estado["intentos"] += 1
+                return self.responder(401, {"detail": "Correo o contraseña incorrectos"})
             if seguro:
                 with candado:
                     estado["intentos"] += 1

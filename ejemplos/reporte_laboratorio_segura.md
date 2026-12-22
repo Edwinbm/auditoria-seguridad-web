@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Objetivo** | http://127.0.0.1:8765 |
-| **Fecha** | 2026-12-13 22:05 |
+| **Objetivo** | http://127.0.0.1:64350 |
+| **Fecha** | 2026-12-22 10:19 |
 | **Estado general** | 🟠 ALTO |
 | **Hallazgos** | 1 (1 alto) |
 
@@ -12,6 +12,12 @@
 | Severidad | Código | Categoría | Descripción |
 |---|---|---|---|
 | 🟠 ALTO | TLS-00 | TLS | El sitio no usa HTTPS |
+
+## Tecnologías detectadas
+
+| Tecnología | Versión |
+|---|---|
+| nginx | _no visible_ |
 
 ## Recomendaciones
 
@@ -29,7 +35,7 @@
     "Content-Security-Policy": "default-src 'self'",
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Permissions-Policy": "camera=(), microphone=()",
-    "Server": "nginx "
+    "Server": "nginx"
   },
   "control_acceso": {
     "/auth/me": 401,
@@ -51,7 +57,7 @@
     {
       "payload": "' OR '1'='1",
       "status": 429,
-      "ms": 4
+      "ms": 2
     },
     {
       "payload": "admin'--",
@@ -66,7 +72,7 @@
     {
       "payload": "1; DROP TABLE users--",
       "status": 429,
-      "ms": 1
+      "ms": 2
     },
     {
       "payload": "' OR 1=1#",
@@ -123,15 +129,75 @@
     "inexistente": 429,
     "existente": 429
   },
+  "xss_reflejado": [
+    {
+      "param": "q",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "search",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "query",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "s",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "redirect",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "next",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "url",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "callback",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "return",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "id",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    },
+    {
+      "param": "name",
+      "reflejado_sin_escapar": false,
+      "status": 200
+    }
+  ],
+  "tecnologias": {
+    "nginx": ""
+  },
   "carga": {
-    "total": 40,
-    "concurrencia": 10,
+    "total": 20,
+    "concurrencia": 5,
     "errores": 0,
     "limitados_429": 0,
-    "promedio_ms": 104,
-    "p95_ms": 1005
+    "promedio_ms": 2,
+    "p95_ms": 4
   }
 }
 ```
 
-*Generado por [auditoria_web.py](https://github.com/Edwinbm/auditoria-seguridad-web) v1.0.0*
+*Generado por [auditoria_web.py](https://github.com/Edwinbm/auditoria-seguridad-web) v1.2.0*

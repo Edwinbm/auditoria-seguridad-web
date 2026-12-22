@@ -631,6 +631,13 @@ sudo fail2ban-client status nombre-auth
 | 2026-06 | fail2ban + IP real detrás de Cloudflare + logs en volumen Docker (Capa 9) | Bloqueo a nivel OS tras 3 intentos fallidos |
 | 2026-06 | joserfc: `.claims` es un dict plano, sin `.validate()` (Capa 3.1) | Bug post-despliegue: todas las peticiones daban 401 |
 | 2026-12 | Automatización de capas 2 y 4 con `auditoria_web.py` | Repetir la auditoría tras cada despliegue y en CI/CD |
+| 2026-12 | Línea base contra ruta inexistente antes de marcar archivos sensibles/docs/path traversal (Capas 1.5, 2.3, 4.6) | Las SPA con catch-all que devuelven 200 a todo generaban falsos positivos |
+| 2026-12 | Evidencia/PoC no destructiva (comando `curl` + fragmento de respuesta) en cada hallazgo automático | Los hallazgos no se podían reproducir a mano para confirmarlos |
+| 2026-12 | XSS reflejado automático (Capa 4) y confirmación en el DOM con navegador real vía Playwright | El script no probaba XSS ni ejecutaba JavaScript para confirmarlo |
+| 2026-12 | Enumeración de subdominios vía crt.sh con resolución de IP (Capa 1.3) | El resumen no listaba los subdominios encontrados |
+| 2026-12 | Identificación de tecnologías/versiones y búsqueda de CVE en el NVD (Capa 3) | Faltaba vincular la tecnología detectada con CVE públicos para el reporte |
+| 2026-12 | Identificación del motor de BD por firmas de error SQL (Capa 4.1) | El tipo de base de datos no se reportaba, solo que había un posible error |
+| 2026-12 | Dominio de prueba con MX real en vez de `.invalid` para rate limiting/enumeración (Capas 4.2, 5.4) | `.invalid` es rechazado por validadores de email con deliverability check, dando falso positivo de RATE-01/AUTH-02 antes de probar el login real (hallado auditando producción) |
 
 ---
 
@@ -639,15 +646,23 @@ sudo fail2ban-client status nombre-auth
 | Capa | Chequeo automático | Códigos |
 |------|--------------------|---------|
 | 1.2 | Versión TLS y vencimiento del certificado | `TLS-*` |
-| 1.5 | Archivos sensibles expuestos (`.env`, `.git/config`, respaldos) | `FILE-01` |
+| 1.3 | Subdominios vía Certificate Transparency (crt.sh) + resolución de IP | `SUB-*` (listado, no hallazgo) |
+| 1.5 | Archivos sensibles expuestos (`.env`, `.git/config`, respaldos), con línea base anti-SPA | `FILE-01` |
 | 2.1 / 6.3 | Headers de seguridad, `Server` y `X-Powered-By` | `HDR-*` |
-| 2.3 | Documentación de API pública | `DOCS-01` |
-| 4.1 | Inyección SQL en el login (booleana, errores y por tiempo) | `SQLI-*` |
+| 2.2 | Puertos de BD expuestos a internet (opcional, `--puertos-bd`) | `DB-01` |
+| 2.3 | Documentación de API pública, con línea base anti-SPA | `DOCS-01` |
+| 3.1 | Identificación de tecnologías/versiones y búsqueda de CVE en el NVD (opcional, `--sin-cves` desactiva) | `CVE-01` |
+| 4.1 | Inyección SQL en el login: booleana vs. línea base, errores con identificación del motor, y *time-based* confirmado | `SQLI-*` |
 | 4.2 / 8 | Rate limiting del login y honeypot anti-bots | `RATE-*` |
 | 4.3 | Endpoints protegidos que responden sin token | `AUTH-01` |
 | 4.5 | CORS que refleja orígenes o usa `*` | `CORS-*` |
-| 4.6 | Path traversal | `PATH-01` |
+| 4.6 | Path traversal, con línea base anti-SPA | `PATH-01` |
+| 4.7 (XSS) | XSS reflejado en parámetros de query, y confirmación de ejecución real en el DOM (opcional, `--dom-xss`, requiere Playwright) | `XSS-01`, `XSS-02` |
 | 5.4 | Enumeración de usuarios | `AUTH-02` |
 | 8 | Carga concurrente (opcional, `--carga N`) | `CARGA-*` |
 
-Las capas 3, 5.1–5.3, 6, 7 y 9 requieren acceso al código o al servidor y se hacen manualmente.
+Cada hallazgo automático trae, cuando aplica, un comando `curl` reproducible y un fragmento de la
+respuesta como evidencia — para confirmarlo a mano antes de incluirlo en el reporte final.
+
+Las capas 5.1–5.3, 6 y 7 (revisión de código, JWT, infraestructura) y 9 (fail2ban) requieren acceso
+al código o al servidor y se hacen manualmente.
