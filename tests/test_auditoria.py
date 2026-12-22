@@ -151,6 +151,45 @@ def test_dominio_reservado_se_detecta_como_no_concluyente_si_se_usara(monkeypatc
         srv.shutdown()
 
 
+def test_detecta_consola_werkzeug_expuesta():
+    srv, url = servidor_demo.iniciar("werkzeug_debug")
+    try:
+        a = auditoria_web.Auditoria(url, silencioso=True)
+        res = a.verificar_werkzeug_debug()
+        assert res["vulnerable"] is True
+        assert "CVE-WERKZEUG-DEBUG" in a.codigos()
+        h = next(x for x in a.hallazgos if x["codigo"] == "CVE-WERKZEUG-DEBUG")
+        assert h["severidad"] == "CRITICO"
+        assert h["evidencia"]["curl"].startswith("curl ")
+    finally:
+        srv.shutdown()
+
+
+def test_no_falso_positivo_consola_werkzeug_en_app_normal(seguro):
+    a = auditoria_web.Auditoria(seguro, silencioso=True)
+    res = a.verificar_werkzeug_debug()
+    assert res["vulnerable"] is False
+    assert "CVE-WERKZEUG-DEBUG" not in a.codigos()
+
+
+def test_prioriza_cves_criticos_por_cvss():
+    a = auditoria_web.Auditoria("http://127.0.0.1", silencioso=True)
+    cves = {
+        "nginx 1.18.0": [
+            {"id": "CVE-2021-TEST-ALTO", "score": 9.8, "resumen": "RCE grave"},
+            {"id": "CVE-2021-TEST-BAJO", "score": 3.1, "resumen": "Info leak menor"},
+        ],
+        "PHP 7.2": [{"id": "CVE-2020-TEST-ALTO", "score": 7.5, "resumen": "Otra cosa"}],
+    }
+    criticos = a.analizar_cves_criticos(cves)
+    assert [c["id"] for c in criticos] == ["CVE-2021-TEST-ALTO", "CVE-2020-TEST-ALTO"]
+    assert "CVE-CRIT-CVE-2021-TEST-ALTO" in a.codigos()
+    assert "CVE-CRIT-CVE-2021-TEST-BAJO" not in a.codigos()  # por debajo del umbral CVSS 7.0
+    h = next(x for x in a.hallazgos if x["codigo"] == "CVE-CRIT-CVE-2021-TEST-ALTO")
+    assert h["severidad"] == "CRITICO"  # CVSS >= 9.0
+    assert "nginx" in h["recomendacion"].lower()
+
+
 def test_enumerar_subdominios_omite_ips(seguro):
     a = auditoria_web.Auditoria(seguro, silencioso=True)  # seguro es http://127.0.0.1:PUERTO
     res = a.enumerar_subdominios()

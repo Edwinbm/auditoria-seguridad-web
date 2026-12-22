@@ -20,6 +20,13 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) ·
   DELAY`/`DBMS_LOCK.SLEEP` por motor de BD, cada uno con un payload de control (delay=0) y
   confirmación por correlación con un segundo delay distinto, para no reportar jitter de red como
   inyección.
+- **Priorización de CVE críticos con remediación inmediata**: de los CVE que encuentra `buscar_cves`
+  (NVD), los que tienen CVSS ≥ 7.0 (HIGH/CRITICAL) se destacan en una sección propia del reporte con
+  la corrección exacta por tecnología (qué actualizar, qué comando, qué reiniciar). Deliberadamente
+  **no** ejecuta exploits genéricos contra CVEs arbitrarios (riesgo real de tumbar el servicio); en
+  su lugar, agrega una verificación activa real y no destructiva del patrón de CVE crítico más común
+  y seguro de confirmar sin exploit: la **consola de depuración de Werkzeug/Flask expuesta en
+  producción** (`CVE-WERKZEUG-DEBUG`, RCE sin autenticación si queda activa).
 
 ### Corregido (falso positivo confirmado en auditoría real)
 - `RATE-01` y `AUTH-02` usaban un correo de prueba con dominio `.invalid` (reservado por RFC 2606,

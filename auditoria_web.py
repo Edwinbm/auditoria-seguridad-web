@@ -169,6 +169,29 @@ DOMINIO_PRUEBA_VALIDO = "gmail.com"
 PUERTOS_BD = {5432: "PostgreSQL", 3306: "MySQL/MariaDB", 27017: "MongoDB", 6379: "Redis",
               1433: "SQL Server", 9200: "Elasticsearch", 11211: "Memcached"}
 
+# Remediación inmediata por tecnología, para el informe de CVEs críticos (ver analizar_cves_criticos).
+# Es orientación general del tipo de corrección; el parche exacto depende de la versión/CVE puntual.
+REMEDIACION_POR_TECNOLOGIA = {
+    "nginx": "Actualizar al paquete nginx estable más reciente del sistema operativo y recargar "
+             "(`nginx -s reload` tras actualizar, o reiniciar el contenedor). Ver el changelog de "
+             "seguridad en nginx.org/en/security_advisories.html para la versión mínima parcheada.",
+    "Apache httpd": "Actualizar httpd a la última versión estable y reiniciar el servicio. Ver "
+                    "httpd.apache.org/security/vulnerabilities_24.html para el CVE puntual.",
+    "Werkzeug": "Actualizar (`pip install -U werkzeug`) y volver a desplegar. Confirmar además que "
+               "`debug=False` / `FLASK_ENV=production` en cualquier instancia expuesta a internet: "
+               "la consola de depuración activa es en sí misma un RCE sin autenticación.",
+    "OpenSSL": "Actualizar el paquete OpenSSL del sistema operativo y REINICIAR todos los procesos "
+              "que lo enlazan (actualizar la librería no basta si el proceso sigue corriendo con la "
+              "versión vieja cargada en memoria). Si el CVE permite fuga de memoria (p. ej. "
+              "Heartbleed/CVE-2014-0160), rotar también los certificados y claves privadas TLS.",
+    "PHP": "Actualizar a una rama de PHP con soporte activo (ver php.net/supported-versions.php) y "
+          "reiniciar php-fpm o el servidor web.",
+    "Express": "Actualizar Express y sus dependencias (`npm audit fix` / `npm update express`) y "
+              "volver a desplegar.",
+    "Microsoft IIS": "Aplicar las actualizaciones de Windows Server/IIS pendientes (Windows Update) "
+                     "y reiniciar el servicio IIS.",
+}
+
 
 class Colores:
     def __init__(self, activos):
@@ -455,6 +478,64 @@ class Auditoria:
             if i < len(con_version) - 1:
                 time.sleep(6)
         return hallados
+
+    def verificar_werkzeug_debug(self):
+        """Verificación ACTIVA y no destructiva de uno de los CVE críticos más comunes y más fáciles
+        de confirmar sin exploit real: la consola de depuración de Werkzeug/Flask (debug=True) activa
+        en producción, que da ejecución remota de código sin autenticación a quien la encuentre. La
+        prueba solo provoca un 404 normal contra una ruta inventada y mira si la respuesta trae el
+        traceback interactivo de Werkzeug -- no ejecuta ningún comando ni toca la consola."""
+        self.seccion("14b. Verificación activa: consola de depuración Werkzeug/Flask expuesta")
+        ruta = "/__auditoria_provoca_error_%s__" % uuid.uuid4().hex[:8]
+        try:
+            r = self.sesion.get(self.target + ruta, timeout=self.timeout)
+        except requests.RequestException as e:
+            self.info("No se pudo probar: %s" % type(e).__name__)
+            return {}
+        texto = (r.text or "").lower()
+        marcadores = ("werkzeug debugger", "/?__debugger__=yes", "console.png",
+                     "werkzeug traceback", "class=\"traceback\"")
+        if any(m in texto for m in marcadores):
+            self.hallazgo("CRITICO", "CVE-WERKZEUG-DEBUG", "CVE crítico confirmado activamente",
+                          "La consola de depuración de Werkzeug/Flask está ACTIVA en producción: "
+                          "da ejecución remota de código sin autenticación a cualquiera que provoque "
+                          "un error (acceso a una consola Python interactiva desde el navegador)",
+                          REMEDIACION_POR_TECNOLOGIA["Werkzeug"],
+                          evidencia=self._evidencia("GET", r.url, r))
+            return {"vulnerable": True}
+        self.ok("Consola de depuración de Werkzeug/Flask no detectada (no expuesta, o no es Flask)")
+        return {"vulnerable": False}
+
+    def analizar_cves_criticos(self, cves):
+        """Prioriza los CVE de buscar_cves() por severidad (CVSS ≥ 7.0 = HIGH/CRITICAL) y agrega,
+        para cada uno, remediación inmediata concreta por tecnología. No intenta explotar CVEs
+        arbitrarios encontrados por palabra clave (muchos son RCE/corrupción de memoria y un PoC
+        mal calibrado podría tumbar el servicio); en vez de eso da severidad + causa + corrección
+        exacta, y deja la confirmación de explotabilidad para una revisión manual dirigida a ese
+        CVE puntual."""
+        self.seccion("14c. CVE críticos: priorización y remediación inmediata")
+        criticos = []
+        for termino, lista in (cves or {}).items():
+            for c in lista:
+                if c.get("score") is not None and c["score"] >= 7.0:
+                    criticos.append(dict(c, termino=termino))
+        criticos.sort(key=lambda c: c["score"], reverse=True)
+        if not criticos:
+            self.ok("Ningún CVE encontrado alcanza severidad HIGH/CRITICAL (CVSS ≥ 7.0) para priorizar")
+            return criticos
+        for c in criticos:
+            producto = c["termino"].rsplit(" ", 1)[0]
+            remediacion = REMEDIACION_POR_TECNOLOGIA.get(
+                producto, "Actualizar '%s' a la última versión estable y volver a desplegar. "
+                "Confirma la versión EXACTA desplegada antes de dar este hallazgo por cerrado: "
+                "la búsqueda es por palabra clave en el NVD, no una coincidencia exacta de versión."
+                % producto)
+            nivel = "CRITICO" if c["score"] >= 9.0 else "ALTO"
+            self.hallazgo(nivel, "CVE-CRIT-%s" % (c["id"] or "sin-id"), "CVE crítico priorizado",
+                          "%s en %s (CVSS %.1f): %s" % (c["id"] or "CVE sin id", c["termino"],
+                                                        c["score"], c["resumen"]),
+                          remediacion)
+        return criticos
 
     # ── chequeos ──────────────────────────────────────────────────────────────
     def revisar_tls(self):
@@ -1048,8 +1129,10 @@ class Auditoria:
         r["dom_estatico"] = self.revisar_dom_estatico()
         tecnologias = self.identificar_tecnologias()
         r["tecnologias"] = tecnologias
+        r["werkzeug_debug"] = self.verificar_werkzeug_debug()
         if cves:
             r["cves"] = self.buscar_cves(tecnologias)
+            r["cves_criticos"] = self.analizar_cves_criticos(r["cves"])
         if dom_xss:
             r["dom_xss"] = self.revisar_dom_xss()
         if puertos_bd:
@@ -1123,6 +1206,24 @@ class Auditoria:
                 L += ["- `%s` (CVSS %s) — %s" % (x["id"], x["score"] if x["score"] is not None else "N/D",
                                                  x["resumen"]) for x in lista]
                 L.append("")
+
+        criticos = self.resultados.get("cves_criticos")
+        if criticos:
+            L += ["", "## 🚨 CVE críticos — remediación inmediata", "",
+                  "> Ordenados por CVSS, de mayor a menor. Esto es priorización por palabra clave, "
+                  "**no** confirmación de explotabilidad (salvo que el hallazgo diga lo contrario); "
+                  "confirma la versión exacta antes de dar un hallazgo por cerrado.", ""]
+            for c in criticos:
+                producto = c["termino"].rsplit(" ", 1)[0]
+                remediacion = REMEDIACION_POR_TECNOLOGIA.get(producto, "Actualizar a la última versión estable.")
+                L += ["### %s — CVSS %.1f (%s)" % (c["id"] or "CVE sin id", c["score"],
+                                                   c["termino"]), "",
+                      c["resumen"], "", "**Corrígelo así, ahora:** %s" % remediacion, ""]
+        if self.resultados.get("werkzeug_debug", {}).get("vulnerable"):
+            L += ["", "## 🚨 Consola de depuración Werkzeug/Flask ACTIVA (confirmado)", "",
+                  "Confirmado en vivo, no por palabra clave: la consola interactiva de depuración "
+                  "responde en producción. Esto es ejecución remota de código sin autenticación.",
+                  "", "**Corrígelo así, ahora:** %s" % REMEDIACION_POR_TECNOLOGIA["Werkzeug"], ""]
 
         evidencias = [h for h in orden if h.get("evidencia")]
         if evidencias:

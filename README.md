@@ -36,7 +36,8 @@ una **metodología de auditoría en 9 capas**. La creé para certificar producto
 | 11 | **XSS reflejado** | Parámetros de query que devuelven HTML sin escapar |
 | 12 | **DOM: análisis estático** | Busca sumideros peligrosos (`innerHTML`, `eval`, `document.write`...) en el HTML/JS del mismo origen, sin navegador |
 | 12b | **XSS en el DOM, real** *(opcional, `--dom-xss`)* | Ejecuta la página en Chromium real (Playwright) para confirmar que el JavaScript inyectado corre de verdad, no solo que el texto se refleja |
-| 13-14 | **Tecnologías y CVE** | Identifica software/versión por headers, cookies y HTML, y busca CVE públicos en el NVD |
+| 13-14 | **Tecnologías y CVE** | Identifica software/versión por headers, cookies y HTML, busca CVE públicos en el NVD y prioriza los de CVSS ≥ 7.0 con remediación inmediata concreta por tecnología |
+| 14b | **Consola Werkzeug/Flask expuesta** | Verificación activa y no destructiva de uno de los CVE críticos más comunes: la consola de depuración activa en producción (RCE sin autenticación) |
 | 15 | **Puertos de BD** *(opcional, `--puertos-bd`)* | Verifica si PostgreSQL/MySQL/Mongo/Redis/MSSQL/Elasticsearch están expuestos a internet |
 | 16 | **Carga** *(opcional, `--carga`)* | Errores 5xx y latencia P95 con peticiones concurrentes |
 

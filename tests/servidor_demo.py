@@ -24,6 +24,7 @@ HEADERS_SEGUROS = {
 def crear_manejador(modo):
     seguro = modo in ("seguro", "valida_email")
     valida_email = modo == "valida_email"
+    debug_expuesto = modo == "werkzeug_debug"
     estado = {"intentos": 0}
     candado = threading.Lock()
 
@@ -63,6 +64,12 @@ def crear_manejador(modo):
                 return self.responder(200, "<h1>App demo</h1><div>%s</div>" % reflejo, "text/html")
             if ruta == "/":
                 return self.responder(200, "<h1>App demo</h1>", "text/html")
+            if debug_expuesto:
+                # Simula la consola de depuración de Werkzeug/Flask activa en producción (debug=True):
+                # cualquier ruta inexistente dispara el traceback interactivo en vez de un 404 normal.
+                return self.responder(500, "<html><body><div class=\"traceback\">"
+                                      "Werkzeug Debugger</div><img src=\"?__debugger__=yes&cmd=resource"
+                                      "&f=console.png\"></body></html>", "text/html")
             if seguro:
                 if ruta.startswith("/api/v1/"):
                     return self.responder(401, {"detail": "No autenticado"})
