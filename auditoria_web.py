@@ -967,9 +967,14 @@ def main(argv=None):
     for s, n in a.conteo().items():
         if n:
             a._p("  %s %s: %d" % (ICONOS[s], s, n))
-    with open(args.output, "w", encoding="utf-8") as f:
-        f.write(a.reporte_markdown())
-    a._p("\nReporte guardado en: %s" % args.output)
+    try:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(a.reporte_markdown())
+        a._p("\nReporte guardado en: %s" % args.output)
+    except OSError as e:
+        # No perder el código de salida (crítico para CI/CD) aunque no se pueda escribir el reporte:
+        # los resultados ya se imprimieron arriba en la consola.
+        sys.stderr.write("⚠️  No se pudo guardar el reporte en '%s': %s\n" % (args.output, e))
     return a.codigo_salida()
 
 
